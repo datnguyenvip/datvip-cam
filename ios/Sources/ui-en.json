@@ -283,5 +283,10 @@
   "Vị trí của tôi": "My location",
   "Chưa cấu hình Google Maps. La bàn vẫn dùng được không có mạng.": "Google Maps is not configured. The compass still works offline.",
   "Thước cân bằng: lưu đường chuẩn và góc vào ảnh và video. Bọt thủy hiển thị riêng trên khung ngắm. Chỉ hỗ trợ kiểm tra sơ bộ; không thay thế thiết bị trắc địa.": "Level crosshair: reference lines and angles are saved in photos and videos. The bubble level is preview only. For preliminary checks; does not replace surveying instruments.",
-  "Bắc thật ở trên": "True north up"
+  "Bắc thật ở trên": "True north up",
+  "Bỏ chọn": "Deselect",
+  "Chọn": "Select",
+  "Không thể đọc tệp ảnh/video này.": "Unable to read this photo/video file.",
+  "Xem ảnh/video": "View Photo/Video",
+  "Xóa ảnh/video này khỏi Camera HT?": "Delete this photo/video from Camera HT?"
 }
