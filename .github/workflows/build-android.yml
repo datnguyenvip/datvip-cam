@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - feature/camera-ht-language-guides-orientation
+      - feature/in-app-media-viewer
     paths:
       - "android/**"
       - ".github/workflows/build-android.yml"
