@@ -5,8 +5,8 @@ import time
 import jwt
 import requests
 
-VERSION = "1.2.3"
-BUILD = "175"
+VERSION = "1.2.4"
+BUILD = "176"
 
 
 def api(method, path, data=None, **params):

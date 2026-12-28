@@ -6,19 +6,42 @@ final class PreviewUIView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
     var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
 }
-private struct PairPreview: UIViewRepresentable {
+private struct LayerPreview: UIViewRepresentable {
     let layer: AVCaptureVideoPreviewLayer
     final class Host: UIView {
         var preview: AVCaptureVideoPreviewLayer?
-        override func layoutSubviews() { super.layoutSubviews(); preview?.frame = bounds }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            preview?.frame = bounds
+            CATransaction.commit()
+        }
     }
     func makeUIView(context: Context) -> Host {
         let host = Host()
+        host.backgroundColor = .black
+        layer.removeFromSuperlayer()
         host.preview = layer
         host.layer.addSublayer(layer)
         return host
     }
-    func updateUIView(_ host: Host, context: Context) {}
+    func updateUIView(_ host: Host, context: Context) {
+        if host.preview !== layer {
+            host.preview?.removeFromSuperlayer()
+            layer.removeFromSuperlayer()
+            host.preview = layer
+            host.layer.addSublayer(layer)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.frame = host.bounds
+        CATransaction.commit()
+    }
+    static func dismantleUIView(_ host: Host, coordinator: ()) {
+        host.preview?.removeFromSuperlayer()
+        host.preview = nil
+    }
 }
 
 struct CameraPreview: UIViewRepresentable {
@@ -140,7 +163,6 @@ struct ContentView: View {
                     HStack {
                         galleryButton
                         captureButton.frame(maxWidth: .infinity)
-                        dualButton
                         flipButton
                         settingsButton
                     }
@@ -162,14 +184,23 @@ struct ContentView: View {
     private var galleryButton: some View {
         chip("photo.on.rectangle") { if !m.isRecording { showGallery = true } }
     }
-    private var dualButton: some View {
+    private var dualToolButton: some View {
         Button { m.toggleDual() } label: {
-            Image(systemName: "pip").foregroundColor(m.dual ? .yellow : .white).frame(width: 44, height: 44)
-        }.disabled(!AVCaptureMultiCamSession.isMultiCamSupported || m.switching || m.isRecording)
-         .accessibilityLabel(AppLanguage.text("Camera kép"))
+            Image(systemName: "pip").font(.system(size: 16))
+                .foregroundColor(m.dual ? .yellow : .white)
+                .frame(width: 44, height: 44)
+                .background(Color.black.opacity(0.6)).clipShape(Circle())
+                .overlay(Circle().stroke(m.dual ? Color.yellow : Color.clear, lineWidth: 2).allowsHitTesting(false))
+        }
+        .buttonStyle(.plain)
+        .disabled(m.switching || m.isRecording)
+        .accessibilityLabel(AppLanguage.text("Camera kép"))
+        .accessibilityIdentifier("dual-camera")
     }
     private var flipButton: some View {
         chip("arrow.triangle.2.circlepath.camera") { if !m.isRecording { m.flip() } }
+            .opacity(m.dual ? 0.45 : 1.0)
+            .disabled(m.dual || m.switching)
     }
     private var settingsButton: some View { chip("gearshape") { showSettings = true } }
     private var captureButton: some View {
@@ -177,7 +208,7 @@ struct ContentView: View {
             if levelEnabled && motion.captureTilt == nil { levelWarning = true }
             else { m.shoot(level: levelEnabled ? motion.captureTilt : nil, orientation: motion.orientation) }
         } } label: { shutterLabel }
-            .disabled(m.switching || (m.dual && m.inset == nil))
+            .disabled(m.switching)
             .accessibilityIdentifier("camera-shutter")
     }
     private var landscapeControls: some View {
@@ -187,7 +218,6 @@ struct ContentView: View {
             Spacer(minLength: 0)
             captureButton
             Spacer(minLength: 0)
-            dualButton
             flipButton.frame(height: 48)
             modeBar
         }
@@ -205,16 +235,34 @@ struct ContentView: View {
                     Color.black
                     ZStack {
                         Group {
-                            if let preview = m.dualPreview { PairPreview(layer: preview).id(ObjectIdentifier(preview)) }
-                            else if !(m.session is AVCaptureMultiCamSession) { CameraPreview(session: m.session).id(ObjectIdentifier(m.session)) }
+                            if let layers = m.dualLayers {
+                                LayerPreview(layer: layers.rear).id(layers.id)
+                            } else {
+                                CameraPreview(session: m.session)
+                            }
                         }
                             .frame(width: land ? fh : fw, height: land ? fw : fh)
                             .rotationEffect(.degrees(-angle))
                             .frame(width: fw, height: fh)
-                        if m.dual, let inset = m.inset {
-                            Image(uiImage: inset).resizable().aspectRatio(contentMode: .fit)
-                                .frame(width: fw * 0.32).padding(fw * 0.03)
-                                .frame(width: fw, height: fh, alignment: .topTrailing).allowsHitTesting(false)
+                        if m.dual, let layers = m.dualLayers {
+                            let pipW = fw * 0.28
+                            let pipH = pipW * (land ? 3.0 / 4.0 : 4.0 / 3.0)
+                            let margin = min(fw, fh) * 0.03
+                            LayerPreview(layer: layers.front)
+                                .id(layers.id)
+                                .frame(width: land ? pipH : pipW, height: land ? pipW : pipH)
+                                .rotationEffect(.degrees(-angle))
+                                .frame(width: pipW, height: pipH)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(Color.white.opacity(0.92), lineWidth: 1.8)
+                                )
+                                .shadow(color: Color.black.opacity(0.45), radius: 4, x: 0, y: 2)
+                                .padding(.top, margin)
+                                .padding(.trailing, margin)
+                                .frame(width: fw, height: fh, alignment: .topTrailing)
+                                .allowsHitTesting(false)
                         }
                         if guides { CompositionGuides(tilt: levelEnabled ? nil : motion.tilt) }
                         if levelEnabled {
@@ -251,6 +299,7 @@ struct ContentView: View {
                 }
                 .overlay(alignment: .bottomTrailing) {
                     LazyVGrid(columns: [GridItem(.fixed(44)), GridItem(.fixed(44))], spacing: 8) {
+                        dualToolButton
                         mini("circle.dotted") { bubbleEnabled.toggle() }
                             .accessibilityLabel(AppLanguage.text("Bọt thủy"))
                             .accessibilityIdentifier("bubble-level")

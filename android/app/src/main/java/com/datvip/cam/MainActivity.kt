@@ -147,6 +147,11 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
     private var dual = false
     private lateinit var dualButton: TextView
     private lateinit var pv: PreviewView
+    private lateinit var insetCard: FrameLayout
+    private lateinit var insetPv: PreviewView
+    private var videoInsetDir: File? = null
+    private val videoInsetFrames = ArrayList<Pair<Long, File>>()
+    private var lastInsetBucket = -1L
     private lateinit var stampOverlay: StampOverlayView
     private lateinit var gpsTv: TextView
     private lateinit var stage: FrameLayout
@@ -377,6 +382,38 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         stage.addView(frame, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         pv = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER; implementationMode = PreviewView.ImplementationMode.COMPATIBLE }
         frame.addView(pv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        insetPv = PreviewView(this).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            isClickable = false; isFocusable = false
+        }
+        val insetBorder = View(this).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            isClickable = false; isFocusable = false
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(2), 0xE6FFFFFF.toInt())
+            }
+        }
+        insetCard = FrameLayout(this).apply {
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            isClickable = false; isFocusable = false
+            background = GradientDrawable().apply {
+                setColor(Color.BLACK)
+                cornerRadius = dp(10).toFloat()
+            }
+            outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+            clipToOutline = true
+            elevation = dp(4).toFloat()
+            addView(insetPv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            addView(insetBorder, FrameLayout.LayoutParams(-1, -1))
+        }
+        frame.addView(insetCard, FrameLayout.LayoutParams(dp(96), dp(128), Gravity.TOP or Gravity.END).apply {
+            setMargins(0, dp(10), dp(10), 0)
+        })
         guides = CompositionGuidesView(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
         frame.addView(guides, FrameLayout.LayoutParams(-1, -1))
         guides.style = LevelStyle.read(sp)
@@ -553,59 +590,108 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             }
         }, ContextCompat.getMainExecutor(this))
     }
+    private fun updateDualUi() {
+        if (!::dualButton.isInitialized) return
+        dualButton.isSelected = dual
+        dualButton.setTextColor(if (dual) Color.YELLOW else Color.WHITE)
+        if (::insetCard.isInitialized) {
+            insetCard.visibility = if (dual) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun bindSingleCamera(p: ProcessCameraProvider, photoViewPort: androidx.camera.core.ViewPort?) {
+        val sel = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+        val preview = Preview.Builder().setTargetAspectRatio(AspectRatio.RATIO_4_3).build()
+            .also { it.setSurfaceProvider(pv.surfaceProvider) }
+        if (videoMode) {
+            val recorder = Recorder.Builder().setQualitySelector(
+                QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD))
+            ).build()
+            val vc = VideoCapture.withOutput(recorder).apply { targetRotation = lastRot }
+            boundCamera = p.bindToLifecycle(this, sel, preview, vc)
+            videoCapture = vc
+        } else {
+            val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setTargetAspectRatio(AspectRatio.RATIO_4_3).setTargetRotation(lastRot).build()
+            val group = if (photoViewPort != null) {
+                UseCaseGroup.Builder().setViewPort(photoViewPort).addUseCase(preview).addUseCase(ic).build()
+            } else {
+                UseCaseGroup.Builder().addUseCase(preview).addUseCase(ic).build()
+            }
+            boundCamera = p.bindToLifecycle(this, sel, group)
+            imageCapture = ic
+        }
+    }
+
     private fun bind() {
         val p = provider ?: return
         if (videoBusy()) return
-        val photoViewPort = if (!videoMode) pv.viewPort ?: run {
+        val photoViewPort = if (!videoMode && !dual) pv.viewPort ?: run {
             pv.post { if (!destroying && !isFinishing) bind() }
             return
-        } else null
-        val preview = Preview.Builder().setTargetAspectRatio(AspectRatio.RATIO_4_3).build().also { it.setSurfaceProvider(pv.surfaceProvider) }
-        val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setTargetAspectRatio(AspectRatio.RATIO_4_3).setTargetRotation(lastRot).build()
+        } else pv.viewPort
+
+        val concurrentSelectors = if (dual) DualCameraComposer.findConcurrentSelectors(this, p) else null
+        if (dual && concurrentSelectors == null) {
+            dual = false
+            updateDualUi()
+            toast(Language.text(this, "Camera kép không khả dụng"))
+            if (boundCamera != null) return
+        }
+
         imageCapture = null
         videoCapture = null
-        val sel = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         try {
             p.unbindAll()
-            dualButton.isSelected = dual
-            dualButton.setTextColor(if (dual) Color.YELLOW else Color.WHITE)
-            if (dual) {
-                val lenses = p.availableConcurrentCameraInfos.firstOrNull { pair ->
-                    pair.any { it.lensFacing == CameraSelector.LENS_FACING_FRONT } &&
-                        pair.any { it.lensFacing == CameraSelector.LENS_FACING_BACK }
-                } ?: error("Camera kép không khả dụng")
-                val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD,
-                    FallbackStrategy.lowerQualityOrHigherThan(Quality.HD))).build()
-                val capture = VideoCapture.withOutput(recorder).apply { targetRotation = lastRot }
-                val group = UseCaseGroup.Builder().addUseCase(preview).addUseCase(capture).build()
-                fun config(facing: Int, settings: androidx.camera.core.CompositionSettings) =
-                    androidx.camera.core.ConcurrentCamera.SingleCameraConfig(
-                        lenses.first { it.lensFacing == facing }.cameraSelector, group, settings, this)
-                val background = androidx.camera.core.CompositionSettings.Builder().build()
-                val inset = androidx.camera.core.CompositionSettings.Builder()
-                    .setScale(0.32f, 0.32f).setOffset(0.62f, 0.62f).build()
-                val pair = p.bindToLifecycle(listOf(config(CameraSelector.LENS_FACING_BACK, background),
-                    config(CameraSelector.LENS_FACING_FRONT, inset)))
+            updateDualUi()
+            if (dual && concurrentSelectors != null) {
+                layoutPreview()
+                val (backSelector, frontSelector) = concurrentSelectors
+                val backPreview = Preview.Builder().build().also { it.setSurfaceProvider(pv.surfaceProvider) }
+                val frontPreview = Preview.Builder().build().also { it.setSurfaceProvider(insetPv.surfaceProvider) }
+                val frontGroup = UseCaseGroup.Builder().addUseCase(frontPreview).build()
+                val backGroupBuilder = UseCaseGroup.Builder().addUseCase(backPreview)
+                var dualVc: VideoCapture<Recorder>? = null
+                if (videoMode) {
+                    val recorder = Recorder.Builder().setQualitySelector(
+                        QualitySelector.fromOrderedList(
+                            listOf(Quality.HD, Quality.SD),
+                            FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
+                        )
+                    ).build()
+                    dualVc = VideoCapture.withOutput(recorder).apply { targetRotation = lastRot }
+                    backGroupBuilder.addUseCase(dualVc)
+                }
+                // Separate UseCaseGroups bypass CameraX's buggy DualOpenGlRenderer/DualSurfaceProcessor
+                // and stream each camera independently to its own TextureView PreviewView.
+                val backConfig = androidx.camera.core.ConcurrentCamera.SingleCameraConfig(
+                    backSelector, backGroupBuilder.build(), this
+                )
+                val frontConfig = androidx.camera.core.ConcurrentCamera.SingleCameraConfig(
+                    frontSelector, frontGroup, this
+                )
+                val pair = p.bindToLifecycle(listOf(backConfig, frontConfig))
+                if (pair.cameras.isEmpty()) error("Camera kép không khả dụng")
                 boundCamera = pair.cameras.first()
-                videoCapture = capture
-            } else if (videoMode) {
-                val recorder = Recorder.Builder().setQualitySelector(
-                    QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD))
-                ).build()
-                val vc = VideoCapture.withOutput(recorder).apply { targetRotation = lastRot }
-                boundCamera = p.bindToLifecycle(this, sel, preview, vc)
-                videoCapture = vc
+                videoCapture = dualVc
             } else {
-                val group = UseCaseGroup.Builder().setViewPort(photoViewPort!!)
-                    .addUseCase(preview).addUseCase(ic).build()
-                boundCamera = p.bindToLifecycle(this, sel, group)
-                imageCapture = ic
+                bindSingleCamera(p, photoViewPort)
             }
             setZoom(zoomRatio)
-        } catch (e: Exception) {
-            if (dual) { dual = false; bind(); toast(Language.text(this, "Camera kép không khả dụng")); return }
-            toast(Language.text(this@MainActivity, "Không mở được camera: {0}", (e.message))) }
+        } catch (e: Throwable) {
+            if (dual) {
+                dual = false
+                updateDualUi()
+                try {
+                    p.unbindAll()
+                    bindSingleCamera(p, photoViewPort)
+                    setZoom(zoomRatio)
+                } catch (_: Throwable) {}
+                toast(Language.text(this, "Camera kép không khả dụng"))
+                return
+            }
+            toast(Language.text(this@MainActivity, "Không mở được camera: {0}", (e.message)))
+        }
     }
 
     private fun setZoom(value: Float) {
@@ -685,8 +771,11 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         }
         recordingAngle=curDeg; recordingStyle=LevelStyle.read(sp); recordingMirrored=recordingLevel && front
         videoFrames.clear(); lastVideoSecond = -1
+        videoInsetFrames.clear(); lastInsetBucket = -1L
+        videoInsetDir = if (dual) File(raw.parentFile, "insets_${raw.nameWithoutExtension}").apply { mkdirs() } else null
         addVideoFrame(0)
-        capture.targetRotation = lastRot
+        sampleVideoInset(0)
+        try { capture.targetRotation = lastRot } catch (_: Throwable) {}
         recordPending = true; updateVideoUi()
         try {
             val pending = capture.output.prepareRecording(this, FileOutputOptions.Builder(raw).build())
@@ -702,28 +791,62 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
                         val durationUs = event.recordingStats.recordedDurationNanos / 1000
                         videoClockUs = durationUs; videoClockElapsed = android.os.SystemClock.elapsedRealtime()
                         addVideoFrame(durationUs)
+                        sampleVideoInset(durationUs)
                         val sec = durationUs / 1_000_000
                         recordStatus.text = String.format(Locale.US, "● %d:%02d", sec / 60, sec % 60)
                     }
                     is VideoRecordEvent.Finalize -> {
                         recording?.close(); recording = null; recordPending = false
+                        val insetSnapshot = videoInsetFrames.toList()
+                        val insetFolder = videoInsetDir
                         if (destroying) return@start
                         if (event.hasError() && event.error != VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE) {
+                            insetFolder?.deleteRecursively()
                             videoProcessing = false
                             updateVideoUi()
                             toast(Language.text(this@MainActivity, "Quay video lỗi ({0}). Hãy thử lại; bản quay tạm được giữ trong app.", (event.error)))
                         } else if (raw.length() > 0) {
                             addVideoFrame(event.recordingStats.recordedDurationNanos / 1000)
-                            exportVideo(raw, videoFrames.toList(), videoStart, videoLocation, videoLandscape)
+                            exportVideo(raw, videoFrames.toList(), videoStart, videoLocation, videoLandscape, insetSnapshot, insetFolder)
                         } else {
+                            insetFolder?.deleteRecursively()
                             raw.delete(); videoProcessing = false; updateVideoUi(); toast(Language.text(this@MainActivity, "Video quá ngắn hoặc không có dữ liệu"))
                         }
                     }
                 }
             }
         } catch (e: Exception) {
+            videoInsetDir?.deleteRecursively(); videoInsetDir = null; videoInsetFrames.clear()
             recording = null; recordPending = false; raw.delete()
             updateVideoUi(); toast(Language.text(this@MainActivity, "Không quay được: {0}", (e.message)))
+        }
+    }
+
+    private fun sampleVideoInset(timeUs: Long) {
+        if (!dual || !::insetPv.isInitialized) return
+        val dir = videoInsetDir ?: return
+        val bucket = timeUs / 160_000
+        if (bucket <= lastInsetBucket) return
+        val rawBmp = try { insetPv.bitmap } catch (_: Throwable) { null } ?: return
+        lastInsetBucket = bucket
+        val deg = recordingAngle
+        val file = File(dir, "inset_${bucket}.jpg")
+        videoInsetFrames.add(timeUs to file)
+        ex.execute {
+            try {
+                val upright = DualCameraComposer.uprightBitmap(rawBmp, deg)
+                val maxSide = 360
+                val scaled = if (maxOf(upright.width, upright.height) > maxSide) {
+                    val ratio = maxSide.toFloat() / maxOf(upright.width, upright.height)
+                    Bitmap.createScaledBitmap(
+                        upright,
+                        (upright.width * ratio).toInt().coerceAtLeast(1),
+                        (upright.height * ratio).toInt().coerceAtLeast(1),
+                        true
+                    )
+                } else upright
+                file.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -744,7 +867,15 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         recording?.stop()
     }
 
-    private fun exportVideo(raw: File, frames: List<VideoStampFrame>, date: Date, location: Location?, landscape: Boolean) {
+    private fun exportVideo(
+        raw: File,
+        frames: List<VideoStampFrame>,
+        date: Date,
+        location: Location?,
+        landscape: Boolean,
+        insetFrames: List<Pair<Long, File>> = emptyList(),
+        insetFolder: File? = null
+    ) {
         videoProcessing = true; updateVideoUi()
         val output = File(raw.parentFile, "stamped_${raw.name}")
         fun fail(message: String) {
@@ -752,7 +883,9 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             if (!destroying && !isFinishing) AlertDialog.Builder(this)
                 .setTitle(Language.text(this@MainActivity, "Chưa lưu được video"))
                 .setMessage(Language.text(this@MainActivity, "{0}\nBản quay gốc còn trong app. Bạn có thể thử xử lý lại.", (message)))
-                .setPositiveButton(Language.text(this@MainActivity, "Thử lại")) { _, _ -> exportVideo(raw, frames, date, location, landscape) }
+                .setPositiveButton(Language.text(this@MainActivity, "Thử lại")) { _, _ ->
+                    exportVideo(raw, frames, date, location, landscape, insetFrames, insetFolder)
+                }
                 .setNegativeButton(Language.text(this@MainActivity, "Để sau"), null).show()
         }
         val metadata = File(raw.path + ".json")
@@ -802,7 +935,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
                     stream.use { target -> output.inputStream().use { it.copyTo(target) } }
                     contentResolver.update(destination, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
                     location?.let { sp.edit().putString("gps_$name", "${it.latitude},${it.longitude}").apply() }
-                    raw.delete(); output.delete(); metadata.delete(); logoFile.delete()
+                    raw.delete(); output.delete(); metadata.delete(); logoFile.delete(); insetFolder?.deleteRecursively()
                     runOnUiThread {
                         videoProcessing = false
                         lastName = name; lastUri = destination; lastMime = "video/mp4"; lastShare = mapLinksOnly(job.optString("share"))
@@ -814,7 +947,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
                     runOnUiThread { fail(e.localizedMessage ?: Language.text(this@MainActivity, "Lỗi lưu video")) }
                 }
             }
-        }, { message -> fail(message) })
+        }, { message -> fail(message) }, insetFrames.filter { it.second.isFile })
     }
 
     private fun offerVideoRecovery() {
@@ -868,16 +1001,26 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         val mirrored = level != null && front
         shotPending = true
         if (dual) {
-            val frame = pv.bitmap
-            if (frame == null || pv.previewStreamState.value != PreviewView.StreamState.STREAMING) {
+            val backRaw = try { pv.bitmap } catch (_: Throwable) { null }
+            val frontRaw = try { insetPv.bitmap } catch (_: Throwable) { null }
+            if (backRaw == null || pv.previewStreamState.value != PreviewView.StreamState.STREAMING || frontRaw == null) {
                 shotPending = false
                 toast(Language.text(this, "Camera chưa sẵn sàng"))
                 return
             }
+            val shotDeg = curDeg
+            if (!destroying && b("shutterSound")) shutterSound.play(MediaActionSound.SHUTTER_CLICK)
             ex.execute {
-                try { saveFrame(frame, level, shotStyle, null) }
-                catch (e: Exception) { toast(Language.text(this, "Lỗi lưu ảnh: {0}", e.message)) }
-                finally { runOnUiThread { shotPending = false } }
+                try {
+                    val backUpright = DualCameraComposer.uprightBitmap(backRaw, shotDeg)
+                    val frontUpright = DualCameraComposer.uprightBitmap(frontRaw, shotDeg)
+                    val merged = DualCameraComposer.composite(backUpright, frontUpright)
+                    saveFrame(merged, level, shotStyle, null)
+                } catch (e: Exception) {
+                    toast(Language.text(this, "Lỗi lưu ảnh: {0}", e.message))
+                } finally {
+                    runOnUiThread { shotPending = false }
+                }
             }
             return
         }
@@ -1069,11 +1212,15 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             // A recording keeps its initial output dimensions; controls may still rotate.
             if (!videoBusy() && !shotPending) {
                 lastRot = when (curDeg) { 90 -> Surface.ROTATION_90; -90 -> Surface.ROTATION_270; 180 -> Surface.ROTATION_180; else -> Surface.ROTATION_0 }
-                imageCapture?.targetRotation = lastRot
-                videoCapture?.targetRotation = lastRot
+                try { imageCapture?.targetRotation = lastRot } catch (_: Throwable) {}
+                if (!dual) {
+                    try { videoCapture?.targetRotation = lastRot } catch (_: Throwable) {}
+                }
             }
             if (recording != null && !recordPending && !videoProcessing && videoClockElapsed > 0) {
-                addVideoFrame(videoClockUs + (android.os.SystemClock.elapsedRealtime()-videoClockElapsed)*1000)
+                val nowUs = videoClockUs + (android.os.SystemClock.elapsedRealtime()-videoClockElapsed)*1000
+                addVideoFrame(nowUs)
+                sampleVideoInset(nowUs)
             }
             return
         }
@@ -1196,6 +1343,8 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         // Let the stage finish measuring before changing texture dimensions.
         // Using its old portrait bounds here would resize the texture twice.
         pv.rotation = -curDeg.toFloat()
+        if (::insetPv.isInitialized) insetPv.rotation = -curDeg.toFloat()
+        layoutPreview()
         guides.gridEnabled = sp.getBoolean("compositionGuides", false)
         guides.visibility = View.VISIBLE
         refresh()
@@ -1219,6 +1368,32 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             previewLp.width = pw; previewLp.height = ph; pv.layoutParams = previewLp
         }
         pv.rotation = -curDeg.toFloat()
+        if (::insetCard.isInitialized && ::insetPv.isInitialized) {
+            val rect = DualCameraComposer.insetRect(
+                size.width,
+                size.height,
+                if (land) 4 else 3,
+                if (land) 3 else 4
+            )
+            val cw = rect.width().toInt().coerceAtLeast(dp(64))
+            val ch = rect.height().toInt().coerceAtLeast(dp(64))
+            val margin = (minOf(size.width, size.height) * 0.03f).toInt().coerceAtLeast(dp(8))
+            val cardLp = insetCard.layoutParams as FrameLayout.LayoutParams
+            if (cardLp.width != cw || cardLp.height != ch || cardLp.topMargin != margin || cardLp.rightMargin != margin) {
+                cardLp.width = cw; cardLp.height = ch
+                cardLp.gravity = Gravity.TOP or Gravity.END
+                cardLp.setMargins(0, margin, margin, 0)
+                insetCard.layoutParams = cardLp
+            }
+            val iw = if (land) ch else cw
+            val ih = if (land) cw else ch
+            val insetLp = insetPv.layoutParams as FrameLayout.LayoutParams
+            if (insetLp.width != iw || insetLp.height != ih) {
+                insetLp.width = iw; insetLp.height = ih
+                insetPv.layoutParams = insetLp
+            }
+            insetPv.rotation = -curDeg.toFloat()
+        }
         pxUnit = minOf(size.width, size.height) / 100f
     }
     private fun quickNote() {

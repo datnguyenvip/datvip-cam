@@ -11,6 +11,9 @@ struct DatvipCamApp: App {
     @State private var invite = false
 
     private func countUse() {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["CAMERA_HT_UI_TESTING"] == "1" { return }
+        #endif
         guard !counted else { return }
         counted = true
         if uses < 3 {

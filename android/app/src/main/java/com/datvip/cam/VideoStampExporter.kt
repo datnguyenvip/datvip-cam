@@ -2,6 +2,8 @@ package com.datvip.cam
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.net.Uri
 import androidx.media3.common.MediaItem
@@ -38,7 +40,8 @@ class VideoStampExporter {
         frames: List<VideoStampFrame>,
         draw: (Bitmap, VideoStampFrame) -> Unit,
         completed: () -> Unit,
-        failed: (String) -> Unit
+        failed: (String) -> Unit,
+        insetFrames: List<Pair<Long, File>> = emptyList()
     ) {
         require(frames.isNotEmpty())
         output.delete()
@@ -46,26 +49,53 @@ class VideoStampExporter {
             private var bitmap: Bitmap? = null
             private var index = 0
             private var drawnIndex = -1
+            private var insetIndex = 0
+            private var drawnInsetIndex = -1
+            private var cachedInsetIdx = -1
+            private var cachedInsetBmp: Bitmap? = null
 
             override fun configure(videoSize: Size) {
                 bitmap?.recycle()
                 bitmap = Bitmap.createBitmap(videoSize.width, videoSize.height, Bitmap.Config.ARGB_8888)
                 drawnIndex = -1
+                drawnInsetIndex = -1
             }
 
             override fun getBitmap(presentationTimeUs: Long): Bitmap {
                 while (index + 1 < frames.size && frames[index + 1].timeUs <= presentationTimeUs) index++
+                val activeInset = if (insetFrames.isNotEmpty()) {
+                    while (insetIndex + 1 < insetFrames.size && insetFrames[insetIndex + 1].first <= presentationTimeUs) {
+                        insetIndex++
+                    }
+                    insetIndex
+                } else -1
                 val result = checkNotNull(bitmap)
-                if (drawnIndex != index) {
+                if (drawnIndex != index || drawnInsetIndex != activeInset) {
                     result.eraseColor(Color.TRANSPARENT)
+                    if (activeInset >= 0) {
+                        if (cachedInsetIdx != activeInset) {
+                            cachedInsetBmp?.recycle()
+                            cachedInsetBmp = try {
+                                BitmapFactory.decodeFile(insetFrames[activeInset].second.absolutePath)
+                            } catch (_: Throwable) { null }
+                            cachedInsetIdx = activeInset
+                        }
+                        cachedInsetBmp?.let {
+                            DualCameraComposer.drawInset(Canvas(result), result.width, result.height, it)
+                        }
+                    }
                     draw(result, frames[index])
                     drawnIndex = index
+                    drawnInsetIndex = activeInset
                 }
                 return result
             }
 
             override fun release() {
                 super.release()
+                cachedInsetBmp?.recycle()
+                cachedInsetBmp = null
+                cachedInsetIdx = -1
                 bitmap?.recycle()
                 bitmap = null
             }

@@ -25,141 +25,367 @@ extension UIImage {
     }
 }
 
+struct DualPreviewLayers: Identifiable {
+    let id = UUID()
+    let rear: AVCaptureVideoPreviewLayer
+    let front: AVCaptureVideoPreviewLayer
+}
+
 final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, AVCapturePhotoCaptureDelegate,
                          AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     private let shutterFeedback = ShutterFeedback()
-    @Published private(set) var session = AVCaptureSession()
+    let session = AVCaptureSession()
     @Published private(set) var dual = false
     @Published private(set) var switching = false
-    @Published private(set) var inset: UIImage?
-    private let secondary = AVCaptureVideoDataOutput()
-    private var currentInset: UIImage?
-    private var lastInset = Date.distantPast
-
-    @Published private(set) var dualPreview: AVCaptureVideoPreviewLayer?
+    @Published private(set) var dualLayers: DualPreviewLayers?
     @Published var dualUnavailable = false
 
+    private var multiSession: AVCaptureMultiCamSession?
+    private var dualRearOut: AVCaptureVideoDataOutput?
+    private var dualFrontOut: AVCaptureVideoDataOutput?
+    private var dualAudioOut: AVCaptureAudioDataOutput?
+    private var latestFrontCG: CGImage?
+    private var lastFrontSample = Date.distantPast
+    private var pendingDualShot: LevelShot?
+    private var recordingOrientation: UIDeviceOrientation = .portrait
+
     func toggleDual() {
-        guard !switching, !isRecording, AVCaptureMultiCamSession.isMultiCamSupported else { return }
-        replaceSession(dualRequested: !dual)
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.toggleDual() }
+            return
+        }
+        guard !switching, !isRecording else { return }
+        guard AVCaptureMultiCamSession.isMultiCamSupported else {
+            dualUnavailable = true
+            return
+        }
+        if dual {
+            disableDualCamera()
+        } else {
+            enableDualCamera()
+        }
     }
 
-    private func replaceSession(dualRequested: Bool) {
+    private func enableDualCamera() {
         switching = true
-        let needsAudio = videoMode
+        let multi = AVCaptureMultiCamSession()
+        let rearLayer = AVCaptureVideoPreviewLayer(sessionWithNoConnection: multi)
+        rearLayer.videoGravity = .resizeAspectFill
+        let frontLayer = AVCaptureVideoPreviewLayer(sessionWithNoConnection: multi)
+        frontLayer.videoGravity = .resizeAspectFill
+
         configurationQueue.async {
-            let old = self.session
-            old.stopRunning()
-            old.beginConfiguration()
-            old.outputs.forEach { old.removeOutput($0) }
-            old.inputs.forEach { old.removeInput($0) }
-            old.commitConfiguration()
-            self.queue.sync { self.currentInset = nil }
-            let candidate = AVCaptureMultiCamSession.isMultiCamSupported && dualRequested
-                ? AVCaptureMultiCamSession() : nil
-            let preview = candidate.flatMap { self.buildPair($0, audio: needsAudio) }
-            if preview == nil, let candidate = candidate {
-                candidate.beginConfiguration()
-                candidate.outputs.forEach { candidate.removeOutput($0) }
-                candidate.inputs.forEach { candidate.removeInput($0) }
-                candidate.commitConfiguration()
+            self.session.stopRunning()
+            if let configured = self.configureMultiCam(multi, rearLayer: rearLayer, frontLayer: frontLayer) {
+                self.queue.sync {
+                    self.dualRearOut = configured.rearOut
+                    self.dualFrontOut = configured.frontOut
+                    self.dualAudioOut = configured.audioOut
+                    self.latestFrontCG = nil
+                    self.lastFrontSample = .distantPast
+                    self.pendingDualShot = nil
+                }
+                self.multiSession = multi
+                self.activeDevice = configured.backDevice
+                multi.startRunning()
+                let actualZoom = Double(configured.backDevice.videoZoomFactor)
+                let limit = min(10.0, Double(configured.backDevice.maxAvailableVideoZoomFactor))
+                DispatchQueue.main.async {
+                    self.front = false
+                    self.dualLayers = DualPreviewLayers(rear: rearLayer, front: frontLayer)
+                    self.dual = true
+                    self.zoom = actualZoom
+                    self.maxZoom = limit
+                    self.switching = false
+                }
+            } else {
+                self.teardownMultiCam(multi)
+                self.configure(self.front ? .front : .back)
+                self.session.startRunning()
+                DispatchQueue.main.async {
+                    self.dualLayers = nil
+                    self.dual = false
+                    self.switching = false
+                    self.dualUnavailable = true
+                }
             }
-            let next: AVCaptureSession = preview == nil ? AVCaptureSession() : candidate!
-            DispatchQueue.main.sync {
-                self.front = false
-                self.inset = nil
-                self.dualPreview = preview
-                self.dual = preview != nil
-                self.session = next
+        }
+    }
+
+    private func disableDualCamera() {
+        switching = true
+        dualLayers = nil
+        dual = false
+        configurationQueue.async {
+            if let multi = self.multiSession {
+                self.teardownMultiCam(multi)
+                self.multiSession = nil
             }
-            if preview == nil { self.configure(.back) }
-            next.startRunning()
+            self.queue.sync {
+                self.dualRearOut = nil
+                self.dualFrontOut = nil
+                self.dualAudioOut = nil
+                self.latestFrontCG = nil
+                self.pendingDualShot = nil
+            }
+            self.configure(self.front ? .front : .back)
+            self.session.startRunning()
             DispatchQueue.main.async {
                 self.switching = false
-                self.dualUnavailable = dualRequested && preview == nil
             }
         }
     }
 
-    private func cameraInput(_ device: AVCaptureDevice, in multi: AVCaptureMultiCamSession) -> AVCaptureInput.Port? {
-        let formats = device.formats.filter {
-            let size = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
-            return $0.isMultiCamSupported && size.width <= 1280 &&
-                $0.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }
-        }
-        guard let format = formats.max(by: {
-            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
-            CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
-        }), let input = try? AVCaptureDeviceInput(device: device),
-              (try? device.lockForConfiguration()) != nil else { return nil }
-        device.activeFormat = format
-        device.unlockForConfiguration()
-        input.videoMinFrameDurationOverride = CMTime(value: 1, timescale: 30)
-        guard multi.canAddInput(input) else { return nil }
-        multi.addInputWithNoConnections(input)
-        return input.ports(for: .video, sourceDeviceType: device.deviceType, sourceDevicePosition: device.position).first
+    private func teardownMultiCam(_ multi: AVCaptureMultiCamSession) {
+        if multi.isRunning { multi.stopRunning() }
+        multi.beginConfiguration()
+        multi.connections.forEach { multi.removeConnection($0) }
+        multi.outputs.forEach { multi.removeOutput($0) }
+        multi.inputs.forEach { multi.removeInput($0) }
+        multi.commitConfiguration()
     }
 
-    private func buildPair(_ multi: AVCaptureMultiCamSession, audio: Bool) -> AVCaptureVideoPreviewLayer? {
-        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera],
-                                                        mediaType: .video, position: .unspecified)
-        guard let pair = discovery.supportedMultiCamDeviceSets.first(where: {
-            $0.contains { $0.position == .front } && $0.contains { $0.position == .back }
-        }), let back = pair.first(where: { $0.position == .back }),
-            let front = pair.first(where: { $0.position == .front }) else { return nil }
-        multi.beginConfiguration()
-        defer { multi.commitConfiguration() }
-        guard let rear = cameraInput(back, in: multi), let selfie = cameraInput(front, in: multi) else { return nil }
+    private struct MultiCamBundle {
+        let backDevice: AVCaptureDevice
+        let rearOut: AVCaptureVideoDataOutput
+        let frontOut: AVCaptureVideoDataOutput
+        let audioOut: AVCaptureAudioDataOutput?
+    }
 
-        func connect(_ port: AVCaptureInput.Port, _ target: AVCaptureOutput) -> AVCaptureConnection? {
+    private func selectMultiCamFormat(_ device: AVCaptureDevice, maxWidth: Int32) -> AVCaptureDevice.Format? {
+        let candidates = device.formats.filter { fmt in
+            guard fmt.isMultiCamSupported else { return false }
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            guard dims.width >= 640, dims.width <= maxWidth, dims.height > 0 else { return false }
+            return fmt.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30.0 && $0.maxFrameRate >= 30.0 }
+        }
+        let fourThree = candidates.filter { fmt in
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            return abs(Double(dims.width) / Double(dims.height) - 4.0 / 3.0) < 0.08
+        }
+        let pool = fourThree.isEmpty ? candidates : fourThree
+        return pool.max {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
+                CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
+        }
+    }
+
+    private func attachMultiCamInput(_ device: AVCaptureDevice, maxWidth: Int32, in multi: AVCaptureMultiCamSession) -> AVCaptureInput.Port? {
+        guard let format = selectMultiCamFormat(device, maxWidth: maxWidth) else { return nil }
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            let fps30 = CMTime(value: 1, timescale: 30)
+            device.activeVideoMinFrameDuration = fps30
+            device.activeVideoMaxFrameDuration = fps30
+            device.unlockForConfiguration()
+        } catch {
+            return nil
+        }
+        guard let input = try? AVCaptureDeviceInput(device: device), multi.canAddInput(input) else { return nil }
+        multi.addInputWithNoConnections(input)
+        // Must be set AFTER adding input to session; adding resets videoMinFrameDurationOverride.
+        input.videoMinFrameDurationOverride = CMTime(value: 1, timescale: 30)
+        return input.ports(for: .video, sourceDeviceType: device.deviceType, sourceDevicePosition: device.position).first
+            ?? input.ports.first(where: { $0.mediaType == .video })
+    }
+
+    private func configureMultiCam(
+        _ multi: AVCaptureMultiCamSession,
+        rearLayer: AVCaptureVideoPreviewLayer,
+        frontLayer: AVCaptureVideoPreviewLayer
+    ) -> MultiCamBundle? {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .builtInTrueDepthCamera],
+            mediaType: .video,
+            position: .unspecified
+        )
+        guard let pair = discovery.supportedMultiCamDeviceSets.first(where: { set in
+            set.contains { $0.position == .back } && set.contains { $0.position == .front }
+        }) else { return nil }
+        guard let back = pair.first(where: { $0.position == .back && $0.deviceType == .builtInWideAngleCamera })
+                ?? pair.first(where: { $0.position == .back }),
+              let front = pair.first(where: { $0.position == .front && $0.deviceType == .builtInWideAngleCamera })
+                ?? pair.first(where: { $0.position == .front }) else { return nil }
+
+        for tierWidth: Int32 in [1920, 1440, 1280, 960] {
+            if let bundle = attemptMultiCamTier(
+                multi, back: back, front: front,
+                rearLayer: rearLayer, frontLayer: frontLayer,
+                maxRearWidth: tierWidth
+            ) {
+                return bundle
+            }
+        }
+        return nil
+    }
+
+    private func attemptMultiCamTier(
+        _ multi: AVCaptureMultiCamSession,
+        back: AVCaptureDevice,
+        front: AVCaptureDevice,
+        rearLayer: AVCaptureVideoPreviewLayer,
+        frontLayer: AVCaptureVideoPreviewLayer,
+        maxRearWidth: Int32
+    ) -> MultiCamBundle? {
+        multi.beginConfiguration()
+        func rollback() -> MultiCamBundle? {
+            multi.connections.forEach { multi.removeConnection($0) }
+            multi.outputs.forEach { multi.removeOutput($0) }
+            multi.inputs.forEach { multi.removeInput($0) }
+            multi.commitConfiguration()
+            return nil
+        }
+        multi.connections.forEach { multi.removeConnection($0) }
+        multi.outputs.forEach { multi.removeOutput($0) }
+        multi.inputs.forEach { multi.removeInput($0) }
+
+        guard let rearPort = attachMultiCamInput(back, maxWidth: maxRearWidth, in: multi),
+              let frontPort = attachMultiCamInput(front, maxWidth: min(maxRearWidth, 1280), in: multi) else {
+            return rollback()
+        }
+
+        func wireOutput(_ port: AVCaptureInput.Port, _ target: AVCaptureOutput) -> AVCaptureConnection? {
             guard multi.canAddOutput(target) else { return nil }
             multi.addOutputWithNoConnections(target)
-            let link = AVCaptureConnection(inputPorts: [port], output: target)
-            guard multi.canAddConnection(link) else { return nil }
-            multi.addConnection(link)
-            return link
+            let conn = AVCaptureConnection(inputPorts: [port], output: target)
+            guard multi.canAddConnection(conn) else { return nil }
+            multi.addConnection(conn)
+            return conn
         }
-        secondary.alwaysDiscardsLateVideoFrames = true
-        secondary.setSampleBufferDelegate(self, queue: queue)
-        guard let frontLink = connect(selfie, secondary) else { return nil }
-        if frontLink.isVideoOrientationSupported { frontLink.videoOrientation = .portrait }
-        if frontLink.isVideoMirroringSupported {
-            frontLink.automaticallyAdjustsVideoMirroring = false
-            frontLink.isVideoMirrored = true
+
+        let rearOut = AVCaptureVideoDataOutput()
+        rearOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        rearOut.alwaysDiscardsLateVideoFrames = true
+        rearOut.setSampleBufferDelegate(self, queue: queue)
+        guard let rearConn = wireOutput(rearPort, rearOut) else { return rollback() }
+        if rearConn.isVideoOrientationSupported { rearConn.videoOrientation = .portrait }
+
+        let frontOut = AVCaptureVideoDataOutput()
+        frontOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        frontOut.alwaysDiscardsLateVideoFrames = true
+        frontOut.setSampleBufferDelegate(self, queue: queue)
+        guard let frontConn = wireOutput(frontPort, frontOut) else { return rollback() }
+        if frontConn.isVideoOrientationSupported { frontConn.videoOrientation = .portrait }
+        if frontConn.isVideoMirroringSupported {
+            frontConn.automaticallyAdjustsVideoMirroring = false
+            frontConn.isVideoMirrored = true
         }
-        if audio {
-            videoOut.setSampleBufferDelegate(self, queue: queue)
-            videoOut.alwaysDiscardsLateVideoFrames = true
-            guard connect(rear, videoOut) != nil else { return nil }
-            if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-               let mic = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: mic),
-               multi.canAddInput(input), let port = input.ports.first(where: { $0.mediaType == .audio }) {
-                multi.addInputWithNoConnections(input)
-                audioOut.setSampleBufferDelegate(self, queue: queue)
-                guard connect(port, audioOut) != nil else { return nil }
+
+        let rearPrevConn = AVCaptureConnection(inputPort: rearPort, videoPreviewLayer: rearLayer)
+        guard multi.canAddConnection(rearPrevConn) else { return rollback() }
+        multi.addConnection(rearPrevConn)
+        if rearPrevConn.isVideoOrientationSupported { rearPrevConn.videoOrientation = .portrait }
+
+        let frontPrevConn = AVCaptureConnection(inputPort: frontPort, videoPreviewLayer: frontLayer)
+        guard multi.canAddConnection(frontPrevConn) else { return rollback() }
+        multi.addConnection(frontPrevConn)
+        if frontPrevConn.isVideoOrientationSupported { frontPrevConn.videoOrientation = .portrait }
+        if frontPrevConn.isVideoMirroringSupported {
+            frontPrevConn.automaticallyAdjustsVideoMirroring = false
+            frontPrevConn.isVideoMirrored = true
+        }
+
+        var attachedAudioOut: AVCaptureAudioDataOutput?
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+           let mic = AVCaptureDevice.default(for: .audio),
+           let micInput = try? AVCaptureDeviceInput(device: mic),
+           multi.canAddInput(micInput) {
+            multi.addInputWithNoConnections(micInput)
+            if let micPort = micInput.ports.first(where: { $0.mediaType == .audio }) {
+                let aOut = AVCaptureAudioDataOutput()
+                aOut.setSampleBufferDelegate(self, queue: queue)
+                if wireOutput(micPort, aOut) != nil {
+                    attachedAudioOut = aOut
+                }
             }
-        } else {
-            guard connect(rear, output) != nil else { return nil }
-            output.maxPhotoQualityPrioritization = .speed
         }
-        let preview = AVCaptureVideoPreviewLayer(sessionWithNoConnection: multi)
-        preview.videoGravity = .resizeAspectFill
-        let link = AVCaptureConnection(inputPort: rear, videoPreviewLayer: preview)
-        guard multi.canAddConnection(link) else { return nil }
-        multi.addConnection(link)
-        guard multi.hardwareCost <= 1 else { return nil }
-        activeDevice = back
-        return preview
+
+        guard multi.hardwareCost <= 1.0, multi.systemPressureCost <= 1.0 else {
+            return rollback()
+        }
+        multi.commitConfiguration()
+        return MultiCamBundle(backDevice: back, rearOut: rearOut, frontOut: frontOut, audioOut: attachedAudioOut)
     }
 
-    private func composite(_ inset: UIImage?, over base: CIImage) -> CIImage {
-        guard let inset = inset, let image = CIImage(image: inset) else { return base }
-        let w = base.extent.width * 0.32
-        let scale = w / image.extent.width
-        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let margin = base.extent.width * 0.03
-        return small.transformed(by: CGAffineTransform(translationX: base.extent.maxX - margin - w,
-            y: base.extent.maxY - margin - small.extent.height)).composited(over: base)
+    private func attachMultiCamAudioIfAuthorized() {
+        configurationQueue.async {
+            guard let multi = self.multiSession,
+                  AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+            let alreadyHasAudio = multi.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }
+            guard !alreadyHasAudio,
+                  let mic = AVCaptureDevice.default(for: .audio),
+                  let micInput = try? AVCaptureDeviceInput(device: mic) else { return }
+            multi.beginConfiguration()
+            var newAudio: AVCaptureAudioDataOutput?
+            if multi.canAddInput(micInput) {
+                multi.addInputWithNoConnections(micInput)
+                if let micPort = micInput.ports.first(where: { $0.mediaType == .audio }) {
+                    let aOut = AVCaptureAudioDataOutput()
+                    aOut.setSampleBufferDelegate(self, queue: self.queue)
+                    if multi.canAddOutput(aOut) {
+                        multi.addOutputWithNoConnections(aOut)
+                        let conn = AVCaptureConnection(inputPorts: [micPort], output: aOut)
+                        if multi.canAddConnection(conn) {
+                            multi.addConnection(conn)
+                            newAudio = aOut
+                        }
+                    }
+                }
+            }
+            multi.commitConfiguration()
+            if let newAudio = newAudio {
+                self.queue.sync { self.dualAudioOut = newAudio }
+            }
+        }
+    }
+
+    static func uprightCI(_ raw: CIImage, orientation: UIDeviceOrientation) -> CIImage {
+        let oriented: CIImage
+        switch orientation {
+        case .landscapeLeft: oriented = raw.oriented(.left)
+        case .landscapeRight: oriented = raw.oriented(.right)
+        case .portraitUpsideDown: oriented = raw.oriented(.down)
+        default: oriented = raw
+        }
+        return oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.minX, y: -oriented.extent.minY))
+    }
+
+    static func centerCropCI(_ image: CIImage, aspect: CGFloat) -> CIImage {
+        let w = image.extent.width, h = image.extent.height
+        guard w > 0, h > 0, aspect > 0 else { return image }
+        var cw = w, ch = h
+        if cw / ch > aspect { cw = ch * aspect } else { ch = cw / aspect }
+        let ow = CGFloat(Int(cw) & ~1), oh = CGFloat(Int(ch) & ~1)
+        guard ow > 0, oh > 0 else { return image }
+        let rect = CGRect(
+            x: image.extent.minX + ((w - ow) / 2).rounded(),
+            y: image.extent.minY + ((h - oh) / 2).rounded(),
+            width: ow,
+            height: oh
+        )
+        return image.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+    }
+
+    static func compositePiP(_ frontRaw: CIImage?, orientation: UIDeviceOrientation, over base: CIImage) -> CIImage {
+        guard let frontRaw = frontRaw, base.extent.width > 0, base.extent.height > 0 else { return base }
+        let land = orientation == .landscapeLeft || orientation == .landscapeRight
+        let pipAspect: CGFloat = land ? (4.0 / 3.0) : (3.0 / 4.0)
+        let front = centerCropCI(uprightCI(frontRaw, orientation: orientation), aspect: pipAspect)
+        guard front.extent.width > 0, front.extent.height > 0 else { return base }
+
+        let targetW = base.extent.width * 0.28
+        let scale = targetW / front.extent.width
+        let scaled = front.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let sw = scaled.extent.width, sh = scaled.extent.height
+        let margin = min(base.extent.width, base.extent.height) * 0.03
+        let tx = base.extent.maxX - margin - sw
+        let ty = base.extent.maxY - margin - sh
+        let border = max(2.0, min(base.extent.width, base.extent.height) * 0.004)
+        let borderRect = CGRect(x: tx - border, y: ty - border, width: sw + border * 2, height: sh + border * 2)
+        let borderCI = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: 0.92)).cropped(to: borderRect)
+        let placed = scaled.transformed(by: CGAffineTransform(translationX: tx - scaled.extent.minX, y: ty - scaled.extent.minY))
+        return placed.composited(over: borderCI.composited(over: base)).cropped(to: base.extent)
     }
     private let output = AVCapturePhotoOutput()
     private let lm = CLLocationManager()
@@ -204,7 +430,6 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         let aspect: CGFloat
         let tilt: Double?
         let style: LevelStyle
-        let inset: UIImage?
     }
     private let shotLock = NSLock()
     private var shots: [Int64: LevelShot] = [:]
@@ -417,8 +642,7 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
     private func configure(_ pos: AVCaptureDevice.Position) {
         session.beginConfiguration()
         let preset: AVCaptureSession.Preset = videoMode ? .hd1920x1080 : .photo
-        if !(session is AVCaptureMultiCamSession), session.canSetSessionPreset(preset) { session.sessionPreset = preset }
-        if session.outputs.contains(secondary) { session.removeOutput(secondary) }
+        if session.canSetSessionPreset(preset) { session.sessionPreset = preset }
         session.inputs.forEach { session.removeInput($0) }
         if let d = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: pos),
            let i = try? AVCaptureDeviceInput(device: d), session.canAddInput(i) {
@@ -442,14 +666,18 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         session.commitConfiguration()
     }
     func flip() { guard !dual, !switching else { return }; front.toggle(); configurationQueue.async { self.configure(self.front ? .front : .back) } }
-    private var minQualityForSession: AVCapturePhotoOutput.QualityPrioritization { output.maxPhotoQualityPrioritization }
     func shoot(level: Double? = nil, orientation: UIDeviceOrientation? = nil) {
-        guard !switching, output.connection(with: .video)?.isActive == true else { return }
+        guard !switching else { return }
         let captureOrientation = orientation ?? devOrient
+        let shot = LevelShot(orientation: captureOrientation, aspect: previewAspect, tilt: level, style: LevelStyle.read())
+        if dual {
+            queue.async { self.pendingDualShot = shot }
+            return
+        }
+        guard output.connection(with: .video)?.isActive == true else { return }
         let settings = AVCapturePhotoSettings()
-        settings.photoQualityPrioritization = minQualityForSession
         shotLock.lock()
-        shots[settings.uniqueID] = LevelShot(orientation: captureOrientation, aspect: previewAspect, tilt: level, style: LevelStyle.read(), inset: dual ? inset : nil)
+        shots[settings.uniqueID] = shot
         shotLock.unlock()
         if let conn = output.connection(with: .video), conn.isVideoOrientationSupported {
             if conn.isVideoMirroringSupported {
@@ -475,8 +703,11 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
     private func reconfigure() {
         DispatchQueue.main.async {
             guard !self.switching else { return }
-            if self.dual { self.replaceSession(dualRequested: true) }
-            else { self.configurationQueue.async { self.configure(self.front ? .front : .back) } }
+            if self.dual {
+                if self.videoMode { self.attachMultiCamAudioIfAuthorized() }
+            } else {
+                self.configurationQueue.async { self.configure(self.front ? .front : .back) }
+            }
         }
     }
     private func avOrientation(_ o: UIDeviceOrientation) -> AVCaptureVideoOrientation {
@@ -495,11 +726,13 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         let mirror = withLevel && front
         recOrient = o; isRecording = true; recSeconds = 0
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.recSeconds += 1 }
+        let isDualMode = dual
         queue.async {
-            if let conn = self.videoOut.connection(with: .video), conn.isVideoOrientationSupported {
+            if !isDualMode, let conn = self.videoOut.connection(with: .video), conn.isVideoOrientationSupported {
                 conn.videoOrientation = self.avOrientation(o)
                 if conn.isVideoMirroringSupported { conn.automaticallyAdjustsVideoMirroring = false; conn.isVideoMirrored = mirror }
             }
+            self.recordingOrientation = o
             self.recURL = FileManager.default.temporaryDirectory.appendingPathComponent("rec_\(UUID().uuidString).mp4")
             self.recStartDate = Date(); self.recLoc = l; self.recCode = self.code(self.recStartDate, l)
             let activeCode = self.recCode
@@ -522,12 +755,12 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
             wr.finishWriting { self.finishVideo(url, d, l) }
         }
     }
-    private func setupWriter(_ pb: CVPixelBuffer, _ pts: CMTime) -> Bool {
-        let w = CGFloat(CVPixelBufferGetWidth(pb)), h = CGFloat(CVPixelBufferGetHeight(pb))
+    private func setupWriter(width w: CGFloat, height h: CGFloat, hasAudio: Bool, _ pts: CMTime) -> Bool {
         let aspect: CGFloat = w > h ? 4.0 / 3.0 : 3.0 / 4.0
         var cw = w, ch = h
         if cw / ch > aspect { cw = ch * aspect } else { ch = cw / aspect }
         let ow = CGFloat(Int(cw) & ~1), oh = CGFloat(Int(ch) & ~1)
+        guard ow > 0, oh > 0 else { return false }
         cropRect = CGRect(x: ((w - ow) / 2).rounded(), y: ((h - oh) / 2).rounded(), width: ow, height: oh)
         outSize = CGSize(width: ow, height: oh)
         guard let url = recURL, let wr = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return false }
@@ -541,7 +774,7 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         guard wr.canAdd(vi) else { return false }
         wr.add(vi)
         var ai: AVAssetWriterInput?
-        if session.inputs.contains(where: { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }) {
+        if hasAudio {
             let a = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 1, AVSampleRateKey: 44100, AVEncoderBitRateKey: 64000])
             a.expectsMediaDataInRealTime = true
             if wr.canAdd(a) { wr.add(a); ai = a }
@@ -551,27 +784,66 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         writer = wr; videoInput = vi; audioInput = ai; adaptor = ad
         return true
     }
+
+    private func completeDualPhoto(rearBuffer: CVPixelBuffer, shot: LevelShot) {
+        let land = shot.orientation == .landscapeLeft || shot.orientation == .landscapeRight
+        let aspect = land ? (1.0 / shot.aspect) : shot.aspect
+        let rearOriented = Self.uprightCI(CIImage(cvPixelBuffer: rearBuffer), orientation: shot.orientation)
+        let croppedRear = Self.centerCropCI(rearOriented, aspect: aspect)
+        let frontRaw = latestFrontCG.map { CIImage(cgImage: $0) }
+        let composited = Self.compositePiP(frontRaw, orientation: shot.orientation, over: croppedRear)
+        guard let cg = ciContext.createCGImage(composited, from: composited.extent) else { return }
+        let capturedImage = UIImage(cgImage: cg)
+        DispatchQueue.main.async { self.shutterFeedback.play() }
+        let d = Date(), l = loc
+        DispatchQueue.global(qos: .userInitiated).async {
+            let base = shot.tilt.map { LevelCrosshairRenderer.render(capturedImage, tilt: $0, style: shot.style) } ?? capturedImage
+            var L = self.lines(d, l)
+            L.rows.append(AppLanguage.text("Mã xác thực: ") + self.code(d, l))
+            let out = self.stamp(base, L)
+            if let jpg = self.jpeg(out, l, metadata: [:]) { self.save(jpg, d, l) }
+        }
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
-        if output === secondary {
-            guard Date().timeIntervalSince(lastInset) >= 1.0 / 24,
+        if let frontOut = dualFrontOut, output === frontOut {
+            let now = Date()
+            guard now.timeIntervalSince(lastFrontSample) >= 1.0 / 12.0,
                   let buffer = CMSampleBufferGetImageBuffer(sb) else { return }
-            let small = CIImage(cvPixelBuffer: buffer).transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
-            guard let cg = ciContext.createCGImage(small, from: small.extent) else { return }
-            lastInset = Date()
-            let image = UIImage(cgImage: cg)
-            currentInset = image
-            DispatchQueue.main.async { if self.dual { self.inset = image } }
+            let raw = CIImage(cvPixelBuffer: buffer)
+            let maxSide = max(raw.extent.width, raw.extent.height)
+            let scale = maxSide > 480 ? (480.0 / maxSide) : 1.0
+            let scaled = scale < 1.0 ? raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : raw
+            if let cg = ciContext.createCGImage(scaled, from: scaled.extent) {
+                latestFrontCG = cg
+                lastFrontSample = now
+            }
             return
         }
+        let isDualVideo = (dualRearOut != nil && output === dualRearOut)
+        if isDualVideo, let shot = pendingDualShot, let pb = CMSampleBufferGetImageBuffer(sb) {
+            pendingDualShot = nil
+            completeDualPhoto(rearBuffer: pb, shot: shot)
+        }
         guard recording else { return }
-        if output === audioOut {
+        if output === audioOut || (dualAudioOut != nil && output === dualAudioOut) {
             if recWriterReady, let ai = audioInput, ai.isReadyForMoreMediaData { ai.append(sb) }
             return
         }
-        guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+        guard output === videoOut || isDualVideo,
+              let pb = CMSampleBufferGetImageBuffer(sb) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+        let rawCI = CIImage(cvPixelBuffer: pb)
+        let orientedSrc = isDualVideo ? Self.uprightCI(rawCI, orientation: recordingOrientation) : rawCI
         if !recWriterReady {
-            if setupWriter(pb, pts) { recWriterReady = true } else { recording = false; return }
+            let activeSession: AVCaptureSession? = isDualVideo ? multiSession : session
+            let hasAudio = activeSession?.inputs.contains(where: { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }) == true
+            if setupWriter(width: orientedSrc.extent.width, height: orientedSrc.extent.height, hasAudio: hasAudio, pts) {
+                recWriterReady = true
+            } else {
+                recording = false
+                return
+            }
         }
         guard let vi = videoInput, vi.isReadyForMoreMediaData, let ad = adaptor, let pool = ad.pixelBufferPool else { return }
         if overlayCI == nil || Date().timeIntervalSince(lastOverlay) >= 1 {
@@ -582,7 +854,7 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         var out: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
         guard let ob = out else { return }
-        let src = CIImage(cvPixelBuffer: pb).cropped(to: cropRect).transformed(by: CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY))
+        let src = orientedSrc.cropped(to: cropRect).transformed(by: CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY))
         if recordingLevel && Date().timeIntervalSince(lastLevelOverlay) >= 0.1 {
             levelOverlay = nil; lastLevelOverlay = Date()
             if let tilt = toolTilt, Date().timeIntervalSince(toolSampleAt) <= 0.5 {
@@ -593,7 +865,8 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
                 levelOverlay = CIImage(image: image)
             }
         }
-        let frame = composite(dual ? currentInset : nil, over: src)
+        let frontRaw = isDualVideo ? latestFrontCG.map { CIImage(cgImage: $0) } : nil
+        let frame = isDualVideo ? Self.compositePiP(frontRaw, orientation: recordingOrientation, over: src) : src
         let leveled = (recordingLevel ? levelOverlay : nil)?.composited(over: frame) ?? frame
         ciContext.render((overlayCI ?? CIImage.empty()).composited(over: leveled), to: ob)
         ad.append(ob, withPresentationTime: pts)
@@ -636,11 +909,7 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         let aspect = land ? 1 / shot.aspect : shot.aspect
         let metadata = photo.metadata
         DispatchQueue.global(qos: .userInitiated).async {
-            var cropped = img.normalized().cropped(to: aspect)
-            if let inset = shot.inset, let base = CIImage(image: cropped),
-               let cg = self.ciContext.createCGImage(self.composite(inset, over: base), from: base.extent) {
-                cropped = UIImage(cgImage: cg)
-            }
+            let cropped = img.normalized().cropped(to: aspect)
             let base = shot.tilt.map { LevelCrosshairRenderer.render(cropped, tilt: $0, style: shot.style) } ?? cropped
             var L = self.lines(d, l)
             L.rows.append(AppLanguage.text("Mã xác thực: ") + self.code(d, l))

@@ -2,6 +2,7 @@ import XCTest
 import UIKit
 import Vision
 import CoreLocation
+import AVFoundation
 
 final class StampTests: XCTestCase {
     private var saved: [String: Any] = [:]
@@ -381,6 +382,35 @@ final class StampTests: XCTestCase {
                 XCTAssertEqual(exported.rect.height / 3, preview.rect.height, accuracy: 0.1)
                 XCTAssertTrue(exported.texts.allSatisfy { exported.rect.insetBy(dx: -0.1, dy: -0.1).contains($0.rect) })
             }
+        }
+    }
+
+    func testDualCameraPiPCompositionAndToggleSafety() throws {
+        let rear = CIImage(color: CIColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 1))
+            .cropped(to: CGRect(x: 0, y: 0, width: 600, height: 800))
+        let front = CIImage(color: CIColor(red: 0.95, green: 0.15, blue: 0.15, alpha: 1))
+            .cropped(to: CGRect(x: 0, y: 0, width: 300, height: 400))
+
+        let merged = CameraModel.compositePiP(front, orientation: .portrait, over: rear)
+        XCTAssertEqual(merged.extent.width, 600)
+        XCTAssertEqual(merged.extent.height, 800)
+
+        let ctx = CIContext()
+        let cg = try XCTUnwrap(ctx.createCGImage(merged, from: merged.extent))
+        XCTAssertEqual(cg.width, 600)
+        XCTAssertEqual(cg.height, 800)
+
+        let rotated = CameraModel.uprightCI(front, orientation: .landscapeLeft)
+        XCTAssertEqual(rotated.extent.origin.x, 0, accuracy: 0.01)
+        XCTAssertEqual(rotated.extent.origin.y, 0, accuracy: 0.01)
+        XCTAssertEqual(rotated.extent.width, 400, accuracy: 0.01)
+        XCTAssertEqual(rotated.extent.height, 300, accuracy: 0.01)
+
+        let model = CameraModel()
+        model.toggleDual()
+        if !AVCaptureMultiCamSession.isMultiCamSupported {
+            XCTAssertFalse(model.dual)
+            XCTAssertTrue(model.dualUnavailable)
         }
     }
 }
