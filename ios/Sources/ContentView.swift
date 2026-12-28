@@ -6,6 +6,21 @@ final class PreviewUIView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
     var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
 }
+private struct PairPreview: UIViewRepresentable {
+    let layer: AVCaptureVideoPreviewLayer
+    final class Host: UIView {
+        var preview: AVCaptureVideoPreviewLayer?
+        override func layoutSubviews() { super.layoutSubviews(); preview?.frame = bounds }
+    }
+    func makeUIView(context: Context) -> Host {
+        let host = Host()
+        host.preview = layer
+        host.layer.addSublayer(layer)
+        return host
+    }
+    func updateUIView(_ host: Host, context: Context) {}
+}
+
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     func makeUIView(context: Context) -> PreviewUIView {
@@ -86,6 +101,9 @@ struct ContentView: View {
         }
         .onAppear { motion.start(); m.previewAspect = 3.0 / 4.0; m.start() }
         .onDisappear { motion.stop() }
+        .alert(AppLanguage.text("Camera kép không khả dụng"), isPresented: $m.dualUnavailable) {
+            Button("OK", role: .cancel) {}
+        }
         .sheet(isPresented: $showLevelSettings) { LevelToolsSettings() }
         .sheet(isPresented: $showCompass) { FengShuiCompass(model: m) }
         .onChange(of: motion.sampleTime) { _ in m.updateTools(tilt: motion.captureTilt, angle: motion.angle) }
@@ -186,7 +204,10 @@ struct ContentView: View {
                 ZStack {
                     Color.black
                     ZStack {
-                        CameraPreview(session: m.session).id(ObjectIdentifier(m.session))
+                        Group {
+                            if let preview = m.dualPreview { PairPreview(layer: preview).id(ObjectIdentifier(preview)) }
+                            else if !(m.session is AVCaptureMultiCamSession) { CameraPreview(session: m.session).id(ObjectIdentifier(m.session)) }
+                        }
                             .frame(width: land ? fh : fw, height: land ? fw : fh)
                             .rotationEffect(.degrees(-angle))
                             .frame(width: fw, height: fh)

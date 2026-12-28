@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       submit_review:
-        description: Submit the already uploaded Camera HT 1.2.2 (174) for App Review
+        description: Submit the already uploaded Camera HT 1.2.3 (175) for App Review
         type: boolean
         default: false
       existing_run_id:
@@ -139,13 +139,13 @@ jobs:
           xcodebuild -project DatvipCam.xcodeproj -scheme DatvipCam -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/CameraHT.xcarchive" \
             DEVELOPMENT_TEAM=FXQ7QLZ2HS CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' \
-            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" CURRENT_PROJECT_VERSION=174 archive
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" CURRENT_PROJECT_VERSION=175 archive
           codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/CameraHT.xcarchive/Products/Applications/DatvipCam.app"
           /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$RUNNER_TEMP/CameraHT.xcarchive/Products/Applications/DatvipCam.app/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print DTSDKName' "$RUNNER_TEMP/CameraHT.xcarchive/Products/Applications/DatvipCam.app/Info.plist"
           APP_INFO="$RUNNER_TEMP/CameraHT.xcarchive/Products/Applications/DatvipCam.app/Info.plist"
-          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP_INFO")" = '1.2.2'
-          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$APP_INFO")" = '174'
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP_INFO")" = '1.2.3'
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$APP_INFO")" = '175'
       - name: Export App Store IPA
         run: |
           python3 - <<'PY'

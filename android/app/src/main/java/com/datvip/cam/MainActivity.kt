@@ -302,8 +302,50 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
     }
     private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
+    private var countNextUse = true
+    private var invitePending = false
+
+    override fun onStop() {
+        super.onStop()
+        countNextUse = !isChangingConfigurations
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (countNextUse) {
+            countNextUse = false
+            val uses = sp.getInt("reviewUseCount", 0)
+            if (uses < 3) {
+                sp.edit().putInt("reviewUseCount", uses + 1).apply()
+                invitePending = uses + 1 == 3
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || !invitePending || isFinishing || isDestroyed) return
+        invitePending = false
+        fun openLink(action: String, url: String) {
+            try { startActivity(Intent(action, Uri.parse(url))) }
+            catch (_: android.content.ActivityNotFoundException) {
+                toast(Language.text(this, "Liên hệ: chobanchotoi@gmail.com"))
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle(Language.text(this, "Đánh giá hoặc góp ý Camera HT"))
+            .setPositiveButton(Language.text(this, "Đánh giá")) { _, _ ->
+                openLink(Intent.ACTION_VIEW, "https://play.google.com/store/apps/details?id=com.datvip.cam")
+            }
+            .setNeutralButton(Language.text(this, "Góp ý")) { _, _ ->
+                openLink(Intent.ACTION_SENDTO, "mailto:chobanchotoi@gmail.com?subject=Camera%20HT")
+            }
+            .setNegativeButton(Language.text(this, "Để sau"), null).show()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        countNextUse = savedInstanceState == null
         shutterSound.load(MediaActionSound.SHUTTER_CLICK)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         NotePresets.installDefaults(sp)
