@@ -6,6 +6,7 @@ on:
     branches:
       - feature/camera-ht-language-guides-orientation
       - feature/in-app-media-viewer
+      - feature/dual-camera
     paths:
       - "android/**"
       - ".github/workflows/build-android.yml"

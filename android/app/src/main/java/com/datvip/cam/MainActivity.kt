@@ -144,6 +144,8 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
     private var videoClockElapsed = 0L
     private var recoveryChecked = false
     private fun videoBusy() = recordPending || recording != null || videoProcessing
+    private var dual = false
+    private lateinit var dualButton: TextView
     private lateinit var pv: PreviewView
     private lateinit var stampOverlay: StampOverlayView
     private lateinit var gpsTv: TextView
@@ -378,6 +380,14 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         zoomBar.addView(zoomLabel); zoomBar.addView(zoomSlider,LinearLayout.LayoutParams(0,dp(44),1f))
 
         val side = GridLayout(this).apply { columnCount = 2 }
+        dualButton = mini("▣") {
+            if (!videoBusy() && !shotPending && provider != null) {
+                dual = !dual
+                if (dual) front = false
+                bind()
+            }
+        }.apply { contentDescription = Language.text(this@MainActivity, "Camera kép") }
+        side.addView(dualButton, LinearLayout.LayoutParams(dp(44), dp(44)))
         val levelButton = mini("⊕") {}.apply {
             fun updateState() {
                 val enabled = sp.getBoolean("levelCrosshair", false)
@@ -461,7 +471,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
             setImageResource(R.drawable.ic_camera_flip); setPadding(dp(11), dp(11), dp(11), dp(11))
             contentDescription = Language.text(this@MainActivity, "Đổi camera trước/sau")
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFF1B2B36.toInt()); setStroke(dp(1), 0xFF2F4452.toInt()) }
-            setOnClickListener { if (!videoBusy()) { front = !front; bind() } }
+            setOnClickListener { if (!videoBusy() && !dual) { front = !front; bind() } }
         }
         bar.addView(cell(flipCamera, 52), one())
         bar.addView(cell(chip("⚙") { if (!videoBusy()) settings() else toast(Language.text(this@MainActivity, "Hãy đợi lưu video")) }, 52), one())
@@ -516,7 +526,28 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         val sel = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         try {
             p.unbindAll()
-            if (videoMode) {
+            dualButton.isSelected = dual
+            dualButton.setTextColor(if (dual) Color.YELLOW else Color.WHITE)
+            if (dual) {
+                val lenses = p.availableConcurrentCameraInfos.firstOrNull { pair ->
+                    pair.any { it.lensFacing == CameraSelector.LENS_FACING_FRONT } &&
+                        pair.any { it.lensFacing == CameraSelector.LENS_FACING_BACK }
+                } ?: error("Camera kép không khả dụng")
+                val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD,
+                    FallbackStrategy.lowerQualityOrHigherThan(Quality.HD))).build()
+                val capture = VideoCapture.withOutput(recorder).apply { targetRotation = lastRot }
+                val group = UseCaseGroup.Builder().addUseCase(preview).addUseCase(capture).build()
+                fun config(facing: Int, settings: androidx.camera.core.CompositionSettings) =
+                    androidx.camera.core.ConcurrentCamera.SingleCameraConfig(
+                        lenses.first { it.lensFacing == facing }.cameraSelector, group, settings, this)
+                val background = androidx.camera.core.CompositionSettings.Builder().build()
+                val inset = androidx.camera.core.CompositionSettings.Builder()
+                    .setScale(0.32f, 0.32f).setOffset(0.62f, 0.62f).build()
+                val pair = p.bindToLifecycle(listOf(config(CameraSelector.LENS_FACING_BACK, background),
+                    config(CameraSelector.LENS_FACING_FRONT, inset)))
+                boundCamera = pair.cameras.first()
+                videoCapture = capture
+            } else if (videoMode) {
                 val recorder = Recorder.Builder().setQualitySelector(
                     QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.FHD))
                 ).build()
@@ -530,7 +561,9 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
                 imageCapture = ic
             }
             setZoom(zoomRatio)
-        } catch (e: Exception) { toast(Language.text(this@MainActivity, "Không mở được camera: {0}", (e.message))) }
+        } catch (e: Exception) {
+            if (dual) { dual = false; bind(); toast(Language.text(this, "Camera kép không khả dụng")); return }
+            toast(Language.text(this@MainActivity, "Không mở được camera: {0}", (e.message))) }
     }
 
     private fun setZoom(value: Float) {
@@ -775,12 +808,13 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
     }
 
     private fun shoot() {
-        val ic = imageCapture ?: return
+        val ic = imageCapture
+        if (!dual && ic == null) return
         if (shotPending) return
         // The previous shot can finish between two sensor events. Apply the current
         // logical orientation here as well, before freezing this shot's level.
         lastRot = when (curDeg) { 90 -> Surface.ROTATION_90; -90 -> Surface.ROTATION_270; 180 -> Surface.ROTATION_180; else -> Surface.ROTATION_0 }
-        ic.targetRotation = lastRot
+        ic?.targetRotation = lastRot
         val level = if (sp.getBoolean("levelCrosshair", false)) {
             val value = guides.tilt
             if (value == null || android.os.SystemClock.elapsedRealtime() - levelSampleAt > 500) {
@@ -791,7 +825,21 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         val shotStyle = LevelStyle.read(sp)
         val mirrored = level != null && front
         shotPending = true
-        ic.takePicture(ex, object : ImageCapture.OnImageCapturedCallback() {
+        if (dual) {
+            val frame = pv.bitmap
+            if (frame == null || pv.previewStreamState.value != PreviewView.StreamState.STREAMING) {
+                shotPending = false
+                toast(Language.text(this, "Camera chưa sẵn sàng"))
+                return
+            }
+            ex.execute {
+                try { saveFrame(frame, level, shotStyle, null) }
+                catch (e: Exception) { toast(Language.text(this, "Lỗi lưu ảnh: {0}", e.message)) }
+                finally { runOnUiThread { shotPending = false } }
+            }
+            return
+        }
+        ic!!.takePicture(ex, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 runOnUiThread { if (!destroying && b("shutterSound")) shutterSound.play(MediaActionSound.SHUTTER_CLICK) }
                 try { process(image, level, mirrored, shotStyle) } catch (e: Exception) { toast(Language.text(this@MainActivity, "Lỗi lưu ảnh: {0}", (e.message))) } finally { image.close(); runOnUiThread { shotPending = false } }
@@ -812,7 +860,11 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         if (rot != 0) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(rot.toFloat()) }, true)
         // Front preview is mirrored. Match it before drawing readable, unmirrored labels.
         if (mirrored) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { setScale(-1f, 1f) }, true)
-        if (!bmp.isMutable) bmp = bmp.copy(Bitmap.Config.ARGB_8888, true)
+        saveFrame(bmp, level, style, bytes)
+    }
+
+    private fun saveFrame(frame: Bitmap, level: Float?, style: LevelStyle, bytes: ByteArray?) {
+        val bmp = if (frame.isMutable) frame else frame.copy(Bitmap.Config.ARGB_8888, true)
         val d = Date()
         val L = lines(d)
         val rows = L.rows + (Language.text(this@MainActivity, "Mã xác thực: ") + code(d))
@@ -831,7 +883,7 @@ class MainActivity : AppCompatActivity(), LocationListener, SensorEventListener 
         try {
             contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val ex = ExifInterface(pfd.fileDescriptor)
-                PhotoMetadata.copy(bytes, ex, bmp.width, bmp.height)
+                if (bytes != null) PhotoMetadata.copy(bytes, ex, bmp.width, bmp.height)
                 if (gl != null) {
                     ex.setLatLong(gl.latitude, gl.longitude)
                     if (gl.hasAltitude()) ex.setAltitude(gl.altitude)

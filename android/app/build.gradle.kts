@@ -16,8 +16,8 @@ android {
         applicationId = "com.datvip.cam"
         minSdk = 29
         targetSdk = 36
-        versionCode = 12
-        versionName = "1.2.0"
+        versionCode = 13
+        versionName = "1.2.2"
         manifestPlaceholders["CAMERA_HT_MAPS_KEY"] = providers.gradleProperty("CAMERA_HT_MAPS_KEY")
             .orElse(providers.environmentVariable("CAMERA_HT_MAPS_KEY"))
             .getOrElse(cameraMapsProperties.getProperty("CAMERA_HT_MAPS_KEY", "")).trim()

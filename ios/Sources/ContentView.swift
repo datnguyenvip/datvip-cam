@@ -122,6 +122,7 @@ struct ContentView: View {
                     HStack {
                         galleryButton
                         captureButton.frame(maxWidth: .infinity)
+                        dualButton
                         flipButton
                         settingsButton
                     }
@@ -143,6 +144,12 @@ struct ContentView: View {
     private var galleryButton: some View {
         chip("photo.on.rectangle") { if !m.isRecording { showGallery = true } }
     }
+    private var dualButton: some View {
+        Button { m.toggleDual() } label: {
+            Image(systemName: "pip").foregroundColor(m.dual ? .yellow : .white).frame(width: 44, height: 44)
+        }.disabled(!AVCaptureMultiCamSession.isMultiCamSupported || m.switching || m.isRecording)
+         .accessibilityLabel(AppLanguage.text("Camera kép"))
+    }
     private var flipButton: some View {
         chip("arrow.triangle.2.circlepath.camera") { if !m.isRecording { m.flip() } }
     }
@@ -152,6 +159,7 @@ struct ContentView: View {
             if levelEnabled && motion.captureTilt == nil { levelWarning = true }
             else { m.shoot(level: levelEnabled ? motion.captureTilt : nil, orientation: motion.orientation) }
         } } label: { shutterLabel }
+            .disabled(m.switching || (m.dual && m.inset == nil))
             .accessibilityIdentifier("camera-shutter")
     }
     private var landscapeControls: some View {
@@ -161,6 +169,7 @@ struct ContentView: View {
             Spacer(minLength: 0)
             captureButton
             Spacer(minLength: 0)
+            dualButton
             flipButton.frame(height: 48)
             modeBar
         }
@@ -177,10 +186,15 @@ struct ContentView: View {
                 ZStack {
                     Color.black
                     ZStack {
-                        CameraPreview(session: m.session)
+                        CameraPreview(session: m.session).id(ObjectIdentifier(m.session))
                             .frame(width: land ? fh : fw, height: land ? fw : fh)
                             .rotationEffect(.degrees(-angle))
                             .frame(width: fw, height: fh)
+                        if m.dual, let inset = m.inset {
+                            Image(uiImage: inset).resizable().aspectRatio(contentMode: .fit)
+                                .frame(width: fw * 0.32).padding(fw * 0.03)
+                                .frame(width: fw, height: fh, alignment: .topTrailing).allowsHitTesting(false)
+                        }
                         if guides { CompositionGuides(tilt: levelEnabled ? nil : motion.tilt) }
                         if levelEnabled {
                             LevelCrosshairView(tilt: motion.tilt, style: levelStyle).allowsHitTesting(false)

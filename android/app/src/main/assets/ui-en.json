@@ -289,5 +289,8 @@
   "Đang chờ vị trí. Bật GPS và cấp quyền vị trí cho Camera HT.": "Waiting for location. Turn on GPS and allow Camera HT to access your location.",
   "Bản đồ đường phố · Cần Internet để tải bản đồ mới.": "Street map · Internet needed to load new map areas.",
   "Chưa có vị trí. Hãy bật vị trí, cấp quyền cho Camera HT và chờ nhận GPS rồi thử lại.": "Location unavailable. Turn on location, allow Camera HT to access it and wait for a GPS fix before trying again.",
-  "Không tìm thấy ứng dụng bản đồ hoặc trình duyệt để mở vị trí.": "No maps app or browser is available to open this location."
+  "Không tìm thấy ứng dụng bản đồ hoặc trình duyệt để mở vị trí.": "No maps app or browser is available to open this location.",
+  "Camera kép": "Dual camera",
+  "Camera kép không khả dụng": "Dual camera unavailable",
+  "Camera chưa sẵn sàng": "Camera is not ready"
 }

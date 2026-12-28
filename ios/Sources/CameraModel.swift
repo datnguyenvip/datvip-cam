@@ -28,7 +28,81 @@ extension UIImage {
 final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, AVCapturePhotoCaptureDelegate,
                          AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     private let shutterFeedback = ShutterFeedback()
-    let session = AVCaptureSession()
+    @Published private(set) var session = AVCaptureSession()
+    @Published private(set) var dual = false
+    @Published private(set) var switching = false
+    @Published private(set) var inset: UIImage?
+    private let secondary = AVCaptureVideoDataOutput()
+    private var currentInset: UIImage?
+    private var lastInset = Date.distantPast
+
+    func toggleDual() {
+        guard !switching, !isRecording, AVCaptureMultiCamSession.isMultiCamSupported else { return }
+        switching = true
+        let enable = !dual
+        configurationQueue.async {
+            self.session.stopRunning()
+            self.session.outputs.forEach { self.session.removeOutput($0) }
+            self.session.inputs.forEach { self.session.removeInput($0) }
+            DispatchQueue.main.sync {
+                self.front = false
+                self.inset = nil
+                self.session = enable ? AVCaptureMultiCamSession() : AVCaptureSession()
+            }
+            self.configure(.back)
+            self.session.startRunning()
+            DispatchQueue.main.async {
+                self.dual = self.secondary.connection(with: .video) != nil
+                self.switching = false
+            }
+        }
+    }
+
+    private func reduceFormat(_ device: AVCaptureDevice) {
+        let formats = device.formats.filter {
+            let width = CMVideoFormatDescriptionGetDimensions($0.formatDescription).width
+            return $0.isMultiCamSupported && width <= 1280 &&
+                $0.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }
+        }
+        guard let format = formats.max(by: {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <
+                CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
+        }), (try? device.lockForConfiguration()) != nil else { return }
+        device.activeFormat = format
+        device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+        device.activeVideoMaxFrameDuration = device.activeVideoMinFrameDuration
+        device.unlockForConfiguration()
+    }
+
+    private func attachInset(to multi: AVCaptureMultiCamSession) {
+        guard let d = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front),
+              let i = try? AVCaptureDeviceInput(device: d), multi.canAddInput(i),
+              multi.canAddOutput(secondary), let port = i.ports.first(where: { $0.mediaType == .video }) else { return }
+        reduceFormat(d)
+        multi.addInputWithNoConnections(i)
+        secondary.alwaysDiscardsLateVideoFrames = true
+        secondary.setSampleBufferDelegate(self, queue: queue)
+        multi.addOutputWithNoConnections(secondary)
+        let link = AVCaptureConnection(inputPorts: [port], output: secondary)
+        if multi.canAddConnection(link) {
+            multi.addConnection(link)
+            if link.isVideoOrientationSupported { link.videoOrientation = .portrait }
+            if link.isVideoMirroringSupported { link.automaticallyAdjustsVideoMirroring = false; link.isVideoMirrored = true }
+            if multi.hardwareCost <= 1 { return }
+        }
+        multi.removeOutput(secondary)
+        multi.removeInput(i)
+    }
+
+    private func composite(_ inset: UIImage?, over base: CIImage) -> CIImage {
+        guard let inset = inset, let image = CIImage(image: inset) else { return base }
+        let w = base.extent.width * 0.32
+        let scale = w / image.extent.width
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let margin = base.extent.width * 0.03
+        return small.transformed(by: CGAffineTransform(translationX: base.extent.maxX - margin - w,
+            y: base.extent.maxY - margin - small.extent.height)).composited(over: base)
+    }
     private let output = AVCapturePhotoOutput()
     private let lm = CLLocationManager()
     private let geocoder = CLGeocoder()
@@ -72,6 +146,7 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         let aspect: CGFloat
         let tilt: Double?
         let style: LevelStyle
+        let inset: UIImage?
     }
     private let shotLock = NSLock()
     private var shots: [Int64: LevelShot] = [:]
@@ -284,10 +359,12 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
     private func configure(_ pos: AVCaptureDevice.Position) {
         session.beginConfiguration()
         let preset: AVCaptureSession.Preset = videoMode ? .hd1920x1080 : .photo
-        if session.canSetSessionPreset(preset) { session.sessionPreset = preset }
+        if !(session is AVCaptureMultiCamSession), session.canSetSessionPreset(preset) { session.sessionPreset = preset }
+        if session.outputs.contains(secondary) { session.removeOutput(secondary) }
         session.inputs.forEach { session.removeInput($0) }
         if let d = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: pos),
            let i = try? AVCaptureDeviceInput(device: d), session.canAddInput(i) {
+            if session is AVCaptureMultiCamSession { reduceFormat(d) }
             session.addInput(i); activeDevice = d
             let actualZoom = Double(d.videoZoomFactor), limit = min(10,Double(d.maxAvailableVideoZoomFactor))
             DispatchQueue.main.async { self.zoom = actualZoom; self.maxZoom = limit }
@@ -305,14 +382,15 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
             audioOut.setSampleBufferDelegate(self, queue: queue)
             session.addOutput(audioOut)
         }
+        if let multi = session as? AVCaptureMultiCamSession { attachInset(to: multi) }
         session.commitConfiguration()
     }
-    func flip() { front.toggle(); configurationQueue.async { self.configure(self.front ? .front : .back) } }
+    func flip() { guard !dual, !switching else { return }; front.toggle(); configurationQueue.async { self.configure(self.front ? .front : .back) } }
     func shoot(level: Double? = nil, orientation: UIDeviceOrientation? = nil) {
         let captureOrientation = orientation ?? devOrient
         let settings = AVCapturePhotoSettings()
         shotLock.lock()
-        shots[settings.uniqueID] = LevelShot(orientation: captureOrientation, aspect: previewAspect, tilt: level, style: LevelStyle.read())
+        shots[settings.uniqueID] = LevelShot(orientation: captureOrientation, aspect: previewAspect, tilt: level, style: LevelStyle.read(), inset: dual ? inset : nil)
         shotLock.unlock()
         if let conn = output.connection(with: .video), conn.isVideoOrientationSupported {
             if conn.isVideoMirroringSupported {
@@ -409,6 +487,17 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         return true
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === secondary {
+            guard Date().timeIntervalSince(lastInset) >= 1.0 / 24,
+                  let buffer = CMSampleBufferGetImageBuffer(sb) else { return }
+            let small = CIImage(cvPixelBuffer: buffer).transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
+            guard let cg = ciContext.createCGImage(small, from: small.extent) else { return }
+            lastInset = Date()
+            let image = UIImage(cgImage: cg)
+            currentInset = image
+            DispatchQueue.main.async { if self.dual { self.inset = image } }
+            return
+        }
         guard recording else { return }
         if output === audioOut {
             if recWriterReady, let ai = audioInput, ai.isReadyForMoreMediaData { ai.append(sb) }
@@ -439,7 +528,8 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
                 levelOverlay = CIImage(image: image)
             }
         }
-        let leveled = (recordingLevel ? levelOverlay : nil)?.composited(over: src) ?? src
+        let frame = composite(dual ? currentInset : nil, over: src)
+        let leveled = (recordingLevel ? levelOverlay : nil)?.composited(over: frame) ?? frame
         ciContext.render((overlayCI ?? CIImage.empty()).composited(over: leveled), to: ob)
         ad.append(ob, withPresentationTime: pts)
     }
@@ -481,7 +571,11 @@ final class CameraModel: NSObject, ObservableObject, CLLocationManagerDelegate, 
         let aspect = land ? 1 / shot.aspect : shot.aspect
         let metadata = photo.metadata
         DispatchQueue.global(qos: .userInitiated).async {
-            let cropped = img.normalized().cropped(to: aspect)
+            var cropped = img.normalized().cropped(to: aspect)
+            if let inset = shot.inset, let base = CIImage(image: cropped),
+               let cg = self.ciContext.createCGImage(self.composite(inset, over: base), from: base.extent) {
+                cropped = UIImage(cgImage: cg)
+            }
             let base = shot.tilt.map { LevelCrosshairRenderer.render(cropped, tilt: $0, style: shot.style) } ?? cropped
             var L = self.lines(d, l)
             L.rows.append(AppLanguage.text("Mã xác thực: ") + self.code(d, l))

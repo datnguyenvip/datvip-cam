@@ -288,5 +288,8 @@
   "Chọn": "Select",
   "Không thể đọc tệp ảnh/video này.": "Unable to read this photo/video file.",
   "Xem ảnh/video": "View Photo/Video",
-  "Xóa ảnh/video này khỏi Camera HT?": "Delete this photo/video from Camera HT?"
+  "Xóa ảnh/video này khỏi Camera HT?": "Delete this photo/video from Camera HT?",
+  "Camera kép": "Dual camera",
+  "Camera kép không khả dụng": "Dual camera unavailable",
+  "Camera chưa sẵn sàng": "Camera is not ready"
 }
