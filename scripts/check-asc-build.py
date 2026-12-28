@@ -16,7 +16,7 @@ def encoded(value):
     return base64.urlsafe_b64encode(value).rstrip(b"=")
 
 
-def get(path, params):
+def request(path, params, method="GET", body=None):
     now = int(time.time())
     header = encoded(json.dumps({"alg": "ES256", "kid": os.environ["ASC_KEY_ID"], "typ": "JWT"}).encode())
     payload = encoded(json.dumps({"iss": os.environ["ASC_ISSUER_ID"], "iat": now - 5, "exp": now + 120, "aud": "appstoreconnect-v1"}).encode())
@@ -24,9 +24,15 @@ def get(path, params):
     key = serialization.load_pem_private_key(os.environ["ASC_PRIVATE_KEY"].encode(), password=None)
     r, s = utils.decode_dss_signature(key.sign(message, ec.ECDSA(hashes.SHA256())))
     token = (message + b"." + encoded(r.to_bytes(32, "big") + s.to_bytes(32, "big"))).decode()
-    request = urllib.request.Request("https://api.appstoreconnect.apple.com/v1/" + path + "?" + urllib.parse.urlencode(params), headers={"Authorization": "Bearer " + token})
+    request = urllib.request.Request("https://api.appstoreconnect.apple.com/v1/" + path + "?" + urllib.parse.urlencode(params), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                                     method=method, data=json.dumps(body).encode() if body else None)
     with urllib.request.urlopen(request, timeout=60) as response:
-        return json.load(response)
+        content = response.read()
+        return json.loads(content) if content else {}
+
+
+def get(path, params):
+    return request(path, params)
 
 
 def status(version, number):

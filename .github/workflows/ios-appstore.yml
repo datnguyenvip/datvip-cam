@@ -213,8 +213,18 @@ jobs:
           python scripts/check-asc-build.py --version 1.2.3 --build 175 --wait --output status.json
           python - <<'PY'
           import json, runpy
-          get = runpy.run_path('scripts/check-asc-build.py')['get']
+          client = runpy.run_path('scripts/check-asc-build.py')
+          get = client['get']
           build = json.load(open('status.json'))['build']['id']
+          old = client['status']('1.2.2', '174')['build']['id']
+          prior = get(f'builds/{old}/betaGroups', {'limit': 200})['data']
+          current = {g['id'] for g in get(f'builds/{build}/betaGroups', {'limit': 200})['data']}
+          for group in prior:
+              if group['attributes']['isInternalGroup'] and group['id'] not in current:
+                  client['request']('betaGroups/' + group['id'] + '/relationships/builds', {}, 'POST',
+                                    {'data': [{'type': 'builds', 'id': build}]})
+          groups = get(f'builds/{build}/betaGroups', {'limit': 200})['data']
+          print('Assigned internal groups:', sum(bool(g['attributes']['isInternalGroup']) for g in groups))
           state = get(f'builds/{build}/buildBetaDetail', {})['data']['attributes']
           print('TestFlight states:', state.get('internalBuildState'), state.get('externalBuildState'))
           PY
