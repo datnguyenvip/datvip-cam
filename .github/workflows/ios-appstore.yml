@@ -10,6 +10,10 @@ on:
         default: false
   workflow_dispatch:
     inputs:
+      verify_testflight:
+        description: Verify processing and internal TestFlight state for build 175
+        type: boolean
+        default: false
       submit_review:
         description: Submit the already uploaded Camera HT 1.2.3 (175) for App Review
         type: boolean
@@ -95,7 +99,7 @@ jobs:
         if: always()
         run: rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8"
   appstore:
-    if: '!inputs.submit_review && !inputs.existing_run_id'
+    if: '!inputs.submit_review && !inputs.verify_testflight && !inputs.existing_run_id'
     runs-on: macos-15-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -193,3 +197,24 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
         run: python scripts/submit-camera-update.py
+
+  verify-testflight:
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_testflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install cryptography
+      - name: Verify TestFlight build 175
+        env:
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
+        run: |
+          python scripts/check-asc-build.py --version 1.2.3 --build 175 --wait --output status.json
+          python - <<'PY'
+          import json, runpy
+          get = runpy.run_path('scripts/check-asc-build.py')['get']
+          build = json.load(open('status.json'))['build']['id']
+          state = get(f'builds/{build}/buildBetaDetail', {})['data']['attributes']
+          print('TestFlight states:', state.get('internalBuildState'), state.get('externalBuildState'))
+          PY

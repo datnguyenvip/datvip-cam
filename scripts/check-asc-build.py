@@ -29,31 +29,33 @@ def get(path, params):
         return json.load(response)
 
 
-def status():
+def status(version, number):
     apps = get("apps", {"filter[bundleId]": "com.datvip.cam"})["data"]
     if len(apps) != 1:
         raise RuntimeError("Expected exactly one Camera HT app in App Store Connect")
     app = apps[0]
-    data = get("builds", {"filter[app]": app["id"], "filter[version]": "172", "include": "preReleaseVersion", "limit": "100"})
+    data = get("builds", {"filter[app]": app["id"], "filter[version]": number, "include": "preReleaseVersion", "limit": "100"})
     versions = {item["id"]: item["attributes"]["version"] for item in data.get("included", []) if item["type"] == "preReleaseVersions"}
-    builds = [item for item in data["data"] if versions.get(item["relationships"]["preReleaseVersion"]["data"]["id"]) == "1.2.0"]
+    builds = [item for item in data["data"] if versions.get(item["relationships"]["preReleaseVersion"]["data"]["id"]) == version]
     if len(builds) > 1:
-        raise RuntimeError("Ambiguous Camera HT 1.2.0 (172) build")
+        raise RuntimeError("Ambiguous Camera HT build")
     build = builds[0] if builds else None
-    return {"app_id": app["id"], "app_name": app["attributes"]["name"], "bundle_id": "com.datvip.cam", "version": "1.2.0", "build_number": "172", "build": {"id": build["id"], **build["attributes"]} if build else None}
+    return {"app_id": app["id"], "app_name": app["attributes"]["name"], "bundle_id": "com.datvip.cam", "version": version, "build_number": number, "build": {"id": build["id"], **build["attributes"]} if build else None}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--version", default="1.2.0")
+    parser.add_argument("--build", default="172")
     parser.add_argument("--wait", action="store_true")
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
     deadline = time.monotonic() + 30 * 60
     while True:
-        result = status()
+        result = status(args.version, args.build)
         Path(args.output).write_text(json.dumps(result, indent=2), encoding="utf-8")
         state = result["build"]["processingState"] if result["build"] else "NOT_VISIBLE"
-        print("Camera HT 1.2.0 (172): " + state, flush=True)
+        print(f"Camera HT {args.version} ({args.build}): " + state, flush=True)
         if state in ("FAILED", "INVALID"):
             raise SystemExit("Apple rejected build processing; see status artifact")
         if not args.wait or state == "VALID":
