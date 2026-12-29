@@ -217,18 +217,16 @@ jobs:
           get = client['get']
           status_data = json.load(open('status.json'))
           build = status_data['build']['id']
-          app_id = status_data['app_id']
-          all_groups = get('betaGroups', {'filter[app]': app_id, 'limit': '200'})['data']
-          current = {g['id'] for g in get(f'builds/{build}/betaGroups', {'limit': '200'})['data']}
-          for group in all_groups:
-              if group['attributes'].get('isInternalGroup') and not group['attributes'].get('hasAccessToAllBuilds') and group['id'] not in current:
-                  try:
-                      client['request']('betaGroups/' + group['id'] + '/relationships/builds', {}, 'POST',
-                                        {'data': [{'type': 'builds', 'id': build}]})
-                  except Exception as exc:
-                      print('Note assigning internal group:', group['attributes'].get('name'), exc)
-          groups = get(f'builds/{build}/betaGroups', {'limit': '200'})['data']
-          print('Assigned internal groups:', sum(bool(g['attributes'].get('isInternalGroup')) for g in groups))
           state = get(f'builds/{build}/buildBetaDetail', {})['data']['attributes']
           print('TestFlight states:', state.get('internalBuildState'), state.get('externalBuildState'))
+          try:
+              app_id = status_data['app_id']
+              all_groups = get('betaGroups', {'filter[app]': app_id, 'limit': '200'})['data']
+              current = {g['id'] for g in get(f'builds/{build}/betaGroups', {'limit': '200'})['data']}
+              for group in all_groups:
+                  if group['attributes'].get('isInternalGroup') and not group['attributes'].get('hasAccessToAllBuilds') and group['id'] not in current:
+                      client['request']('betaGroups/' + group['id'] + '/relationships/builds', {}, 'POST',
+                                        {'data': [{'type': 'builds', 'id': build}]})
+          except Exception as exc:
+              print('Beta group sync skipped (API key scope):', exc)
           PY
