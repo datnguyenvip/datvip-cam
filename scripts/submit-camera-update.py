@@ -59,8 +59,8 @@ print("Version", vid, version["attributes"]["appStoreState"], flush=True)
 if version["attributes"]["appStoreState"] in ("WAITING_FOR_REVIEW", "IN_REVIEW", "READY_FOR_SALE"):
     raise SystemExit(0)
 api("PATCH", f"appStoreVersions/{vid}/relationships/build", ref("builds", builds[0]["id"])["data"])
-notes = {"vi": "Bật Camera kép khi chụp ảnh hoặc quay video để thêm khung camera trước ở góc trên bên phải trên iPhone hỗ trợ.",
-         "en": "Use Dual Camera in Photo or Video to add a front-camera inset on supported iPhones."}
+notes = {"vi": "Sửa triệt để lỗi văng ứng dụng khi bật chế độ Camera kép (chụp ảnh và quay video đồng thời 2 camera trước/sau) và tối ưu độ ổn định.",
+         "en": "Fixed crash when enabling Dual Camera mode for concurrent front/back photo and video capture, and improved overall stability."}
 for loc in api("GET", f"appStoreVersions/{vid}/appStoreVersionLocalizations")["data"]:
     language = loc["attributes"]["locale"].split("-")[0]
     if language in notes:

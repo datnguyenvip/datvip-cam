@@ -2,8 +2,27 @@ name: Build and sign Android APK and AAB
 
 on:
   workflow_dispatch:
+    inputs:
+      upload_play:
+        description: Upload signed AAB to Google Play Console (if GOOGLE_PLAY_SERVICE_ACCOUNT_JSON is set)
+        type: boolean
+        default: true
+      play_track:
+        description: Google Play track to publish to
+        type: choice
+        options:
+          - production
+          - internal
+          - beta
+          - alpha
+        default: production
+      verify_play_only:
+        description: Verify Google Play API credentials without building or modifying releases
+        type: boolean
+        default: false
   push:
     branches:
+      - main
       - feature/camera-ht-language-guides-orientation
       - feature/in-app-media-viewer
       - feature/dual-camera
@@ -15,7 +34,21 @@ permissions:
   contents: read
 
 jobs:
+  verify-play:
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_play_only
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Install Google Play API client
+        run: python3 -m pip install --quiet google-api-python-client google-auth
+      - name: Verify Google Play Console access
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: python3 scripts/publish-google-play.py --verify-only
+
   build:
+    if: "!(github.event_name == 'workflow_dispatch' && inputs.verify_play_only)"
     runs-on: ubuntu-latest
 
     steps:
@@ -115,6 +148,21 @@ jobs:
             signed-output/CameraHT-release-signed.aab
             signed-output/CameraHT-release-signed.apk
           if-no-files-found: error
+
+      - name: Publish signed AAB to Google Play Console
+        if: "${{ github.event_name != 'workflow_dispatch' || inputs.upload_play }}"
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_TRACK: ${{ inputs.play_track || 'production' }}
+        run: |
+          if [[ -z "$GOOGLE_PLAY_SERVICE_ACCOUNT_JSON" ]]; then
+            echo "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON secret is not configured yet; skipping Play Store upload."
+            exit 0
+          fi
+          python3 -m pip install --quiet google-api-python-client google-auth
+          python3 scripts/publish-google-play.py \
+            --aab signed-output/CameraHT-release-signed.aab \
+            --track "$PLAY_TRACK"
 
       - name: Upload validation reports
         if: always()
